@@ -23,6 +23,18 @@ _RESULTS: list[PerfResult] = []
 
 _RESULTS_JSON_PREFIX = "__TILELANG_PERF_RESULTS_JSON__="
 
+# Categories excluded because they depend on hardware features
+# (FP8 / FP4 MMA, warp specialization, etc.) not supported on the target GPU.
+# Override at runtime with TL_SKIP_CATEGORIES="a,b,c" (comma-separated).
+_DEFAULT_SKIP_CATEGORIES = {"dequantize_gemm", "gemm_fp8", "warp_specialize", "minference"}
+
+
+def _skip_categories() -> set[str]:
+    env = os.environ.get("TL_SKIP_CATEGORIES")
+    if env is None:
+        return set(_DEFAULT_SKIP_CATEGORIES)
+    return {c.strip() for c in env.split(",") if c.strip()}
+
 
 def _parse_table(output: str) -> dict[str, float]:
     # Prefer a single JSON marker line if present.
@@ -66,8 +78,13 @@ def _discover_bench_files(examples_root: Path) -> list[Path]:
     files: list[Path] = []
     for pat in patterns:
         files.extend(examples_root.rglob(pat))
-    # Avoid picking up things like __pycache__ etc.
-    return sorted({p for p in files if p.is_file() and p.name != "__init__.py"})
+    skip = _skip_categories()
+    # Avoid picking up things like __pycache__ etc., and skip unsupported
+    # categories (matched by the immediate parent folder name).
+    return sorted({
+        p for p in files
+        if p.is_file() and p.name != "__init__.py" and p.parent.name not in skip
+    })
 
 
 def regression_all(examples_root: str | os.PathLike[str] | None = None) -> None:
