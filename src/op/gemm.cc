@@ -74,7 +74,8 @@ void RegisterGemmImpl(GemmImpl impl) {
  *   expected layout is:
  *     [Aptr, Bptr, Cptr, trans_A (Bool), trans_B (Bool),
  *      M (Int), N (Int), K (Int), policy (Int), clear_accum (Bool),
- *      stride_A (Int), stride_B (Int), offset_A (Int), offset_B (Int),
+ *      stride_A (Int), stride_B (Int), offset_A (PrimExpr),
+ *      offset_B (PrimExpr),
  *      (optional) kPack (Int), (optional) internal wg_wait (Int),
  *      (optional) mbar (BufferLoad), cCoord_y (PrimExpr), cCoord_x (PrimExpr)]
  */
@@ -102,8 +103,8 @@ Gemm::Gemm(Array<PrimExpr> args, Map<String, ObjectRef> annotations) {
   node->clearAccum_ = args[9].as<PrimExpr>().value();
   node->strideA_ = args[10].as<IntImm>().value()->value;
   node->strideB_ = args[11].as<IntImm>().value()->value;
-  node->offsetA_ = args[12].as<IntImm>().value()->value;
-  node->offsetB_ = args[13].as<IntImm>().value()->value;
+  node->offsetA_ = args[12].as<PrimExpr>().value();
+  node->offsetB_ = args[13].as<PrimExpr>().value();
   if (args.size() > 14) {
     node->kPack_ = args[14].as<IntImm>().value()->value;
     if (node->kPack_ != 1 && node->kPack_ != 2) {
@@ -158,6 +159,27 @@ AccessRegions GemmNode::GetAccessRegions() const {
   return result;
 }
 
+ffi::Array<BufferRegion> GemmNode::GetReadBeforeWriteRegions() const {
+  ffi::Array<BufferRegion> result;
+  result.push_back(aRegion_);
+  result.push_back(bRegion_);
+  if (sfaRegion_.defined()) {
+    result.push_back(sfaRegion_);
+  }
+  if (sfbRegion_.defined()) {
+    result.push_back(sfbRegion_);
+  }
+  // The accumulator's old contents are consumed only when the clear is
+  // provably absent. GetAccessRegions() uses !is_one() because a clear that
+  // cannot be proven still creates a read dependency for pipelining; here the
+  // question is whether the op definitely reads, so the pipelined idiom
+  // `clear_accum=(k == 0)` must not count.
+  if (is_zero(clearAccum_)) {
+    result.push_back(cRegion_);
+  }
+  return result;
+}
+
 TileOperator GemmNode::Clone() const {
   auto op = make_object<GemmNode>(*this);
   return Gemm(op);
@@ -184,7 +206,7 @@ Stmt GemmNode::Lower(const LowerArgs &lower_args,
     // side.
     auto prim_func = Downcast<PrimFunc>(
         (*f)(GetRef<Gemm>(this), lower_args.layout_map, lower_args.target,
-             lower_args.thread_bounds, lower_args.thread_var, mbar_phase));
+             lower_args.thread_bounds, lower_args.thread_index, mbar_phase));
     ICHECK(prim_func->attrs.defined());
     auto global_symbol = prim_func->attrs.GetAttr<String>("global_symbol");
     ICHECK(global_symbol.has_value());

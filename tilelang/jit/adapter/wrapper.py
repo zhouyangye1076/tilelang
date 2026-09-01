@@ -13,7 +13,6 @@ from .utils import (
     is_cuda_target,
     is_hip_target,
     is_cpu_target,
-    get_annotated_mod,
     pythonic_expr,
     parse_function_call_args,
     parse_tma_descriptor_args,
@@ -206,6 +205,17 @@ class BaseWrapper(ABC):
 
 
 logger = logging.getLogger(__name__)
+
+
+def _require_lowered_modules(
+    device_mod: IRModule | None,
+    host_mod: IRModule | None,
+) -> tuple[IRModule, IRModule]:
+    """Require adapter metadata to come from the compiler's lowering result."""
+    missing = [name for name, mod in (("device_mod", device_mod), ("host_mod", host_mod)) if mod is None]
+    if missing:
+        raise ValueError(f"Adapter source generation requires pre-lowered device_mod and host_mod; missing: {', '.join(missing)}.")
+    return device_mod, host_mod
 
 
 class TLCUDASourceWrapper:
@@ -446,12 +456,13 @@ class TLCUDASourceWrapper:
 
         return tma_descriptor_init
 
+    def get_cuda_host_adapter_include(self) -> str:
+        if is_cuda_target(self.target) and self.tma_descriptor_args is not None:
+            return "#include <cutlass/cuda_host_adapter.hpp>\n"
+        return ""
+
     def parse_source_information(self):
-        if self.device_mod is None or self.host_mod is None:
-            with tvm.transform.PassContext(opt_level=3, config=self.pass_configs):
-                device_mod, host_mod = get_annotated_mod(self.mod, self.target)
-            self.device_mod = device_mod
-            self.host_mod = host_mod
+        self.device_mod, self.host_mod = _require_lowered_modules(self.device_mod, self.host_mod)
         assert len(self.device_mod.functions) >= 1, "Device module should have at least one function."
         assert len(self.host_mod.functions) == 1, "Only support one function in host module."
 
@@ -615,7 +626,7 @@ class TLCUDASourceWrapper:
         # Create the host function wrapper for the CUDA kernel
         host_func = self.create_dispatch_func(code, function_informations)
         # Combine the source, initialization function, and host function to form the complete library code
-        lib_code = self.source + init_func + host_func
+        lib_code = self.source + self.get_cuda_host_adapter_include() + init_func + host_func
         return lib_code
 
     def get_stream_type(self) -> dict[str, str]:
@@ -841,11 +852,7 @@ class TLCPUSourceWrapper:
         return host_func
 
     def parse_source_information(self):
-        if self.device_mod is None or self.host_mod is None:
-            with tvm.transform.PassContext(opt_level=3, config=self.pass_configs), self.target:
-                device_mod, host_mod = get_annotated_mod(self.mod, self.target)
-            self.device_mod = device_mod
-            self.host_mod = host_mod
+        self.device_mod, self.host_mod = _require_lowered_modules(self.device_mod, self.host_mod)
         assert len(self.device_mod.functions) >= 1, "Device module should have at least one function."
         assert len(self.host_mod.functions) == 1, "Only support one function in host module."
 

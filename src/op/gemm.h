@@ -108,7 +108,8 @@ public:
   bool transA_, transB_;
   int m_, n_, k_;
   int strideA_, strideB_;
-  int offsetA_, offsetB_;
+  // Offsets may be symbolic (e.g. a sliced operand B[:, j*64:...] in a loop).
+  PrimExpr offsetA_, offsetB_;
   PrimExpr clearAccum_ = const_false();
   tirx::BufferLoad mbar_; // mbar is optional, only used for TCGEN5MMA
   Array<PrimExpr> cCoords_;
@@ -162,6 +163,7 @@ public:
   LayoutMap InferLayout(const LayoutInferArgs &layout_args,
                         InferLevel level) const override;
   AccessRegions GetAccessRegions() const override;
+  ffi::Array<tirx::BufferRegion> GetReadBeforeWriteRegions() const override;
 
   TileOperator Clone() const;
 

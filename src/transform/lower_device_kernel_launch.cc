@@ -1,22 +1,3 @@
-/*
- * Licensed to the Apache Software Foundation (ASF) under one
- * or more contributor license agreements.  See the NOTICE file
- * distributed with this work for additional information
- * regarding copyright ownership.  The ASF licenses this file
- * to you under the Apache License, Version 2.0 (the
- * "License"); you may not use this file except in compliance
- * with the License.  You may obtain a copy of the License at
- *
- *   http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
-
 /*!
  * \file lower_device_kernel_launch.cc
  * \brief Split device function from host.
@@ -31,6 +12,7 @@
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
+#include "common/storage_size.h"
 #include "runtime/thread_storage_scope.h"
 #include "tir/transforms/ir_utils.h"
 
@@ -163,21 +145,20 @@ private:
   }
 
   void VisitStmt_(const AllocBufferNode *op) final {
-    auto storage_scope =
-        runtime::StorageScope::Create(GetPtrStorageScope(op->buffer->data));
+    auto scope = GetPtrStorageScope(op->buffer->data);
+    if (scope == "metal.cooperative_tensor") {
+      StmtVisitor::VisitStmt_(op);
+      return;
+    }
+
+    auto storage_scope = runtime::StorageScope::Create(scope);
     if (storage_scope.rank == runtime::StorageRank::kShared &&
         storage_scope.tag == ".dyn") {
       ICHECK(!dyn_shmem_size.defined())
           << "Only one dynamic shared memory allocation is allowed.";
       ICHECK_GT(op->buffer->shape.size(), 0);
 
-      PrimExpr dyn_size = Integer(1);
-      for (const auto &extent : op->buffer->shape) {
-        dyn_size *= extent;
-      }
-      dyn_size *= op->buffer->dtype.bytes() * op->buffer->dtype.lanes();
-
-      dyn_shmem_size = dyn_size;
+      dyn_shmem_size = GetBufferStorageSizeBytes(op->buffer);
     }
     StmtVisitor::VisitStmt_(op);
   }
@@ -334,7 +315,7 @@ private:
       // launch, but need to be replaced with call_extern.
       extern_function_call_.insert(gvar);
       Array<PrimExpr> args;
-      args.push_back(StringImm(gvar->name_hint));
+      args.push_back(StringImm(dev_info.global_symbol));
       for (const auto &arg : node->args) {
         args.push_back(arg);
       }

@@ -3,6 +3,10 @@
 
 from .layout import Layout  # noqa: F401
 from .fragment import Fragment  # noqa: F401
+from .partial_fragment import (
+    PartialFragment,  # noqa: F401
+    make_fully_replicated_partial_fragment,  # noqa: F401
+)
 from .swizzle import (
     make_swizzled_layout,  # noqa: F401
     make_volta_swizzled_layout,  # noqa: F401
@@ -17,4 +21,5 @@ from .swizzle import (
     make_fully_replicated_layout_fragment,  # noqa: F401
 )
 from .gemm_sp import make_cutlass_metadata_layout  # noqa: F401
+from .swizzle_mode import SwizzleMode  # noqa: F401
 from . import cute  # noqa: F401  (registers tl.cute.* FFI objects on import)

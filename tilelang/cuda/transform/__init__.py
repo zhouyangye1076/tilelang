@@ -3,6 +3,17 @@
 from .. import _ffi_api
 
 
+def AnnotateDeviceBoundTmaCopies():
+    """Mark tile copies whose TensorMap base is defined in the device body.
+
+    Returns
+    -------
+    fpass : tvm.transform.Pass
+        The result pass
+    """
+    return _ffi_api.AnnotateDeviceBoundTmaCopies()  # type: ignore
+
+
 def ProducerConsumerWarpSpecialized():
     """Producer-consumer warp specialization at the tile-op level.
 
@@ -126,12 +137,29 @@ def AnnotateWarpGroupRegAlloc():
     return _ffi_api.AnnotateWarpGroupRegAlloc()  # type: ignore
 
 
+def MaterializeWSSchedule():
+    """Materialize a user-provided warp-specialization schedule.
+
+    Consumes the ``ws_schedule`` block annotation attached by
+    ``T.annotate_ws_schedule`` and rewrites the kernel into explicit
+    warp-specialized form (role branches, multi-versioned buffers,
+    mbarrier synchronization, TMA copies, async tcgen05 MMA).
+
+    Returns
+    -------
+    fpass : tvm.transform.Pass
+        The result pass
+    """
+    return _ffi_api.MaterializeWSSchedule()  # type: ignore
+
+
 def PersistThreadblock():
     """PersistThreadblock"""
     return _ffi_api.PersistThreadblock()  # type: ignore
 
 
 __all__ = [
+    "AnnotateDeviceBoundTmaCopies",
     "AnnotateWarpGroupRegAlloc",
     "FuseMBarrierArriveExpectTx",
     "InjectFenceProxy",
@@ -143,6 +171,7 @@ __all__ = [
     "LowerSharedBarrier",
     "LowerSharedTmem",
     "MarkCudaSyncCalls",
+    "MaterializeWSSchedule",
     "PersistThreadblock",
     "ProducerConsumerWarpSpecialized",
 ]

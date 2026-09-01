@@ -8,12 +8,13 @@ from collections.abc import Sequence
 
 import tvm
 import tvm_ffi
-from tvm.ir import PrimExpr
+from tvm.ir import PrimExpr, Range
 from tvm.ir.base import Node
 from tvm.runtime import Scriptable
 
 from tilelang._typing import BufferLikeType
 from . import _cute_ffi_api
+from .swizzle_mode import SwizzleMode
 
 PyIntTuple = Union[int, PrimExpr, "ScaledBasis", tuple]
 IntTupleLike = Union[int, PrimExpr, "ScaledBasis", Sequence, "IntTuple"]
@@ -61,6 +62,13 @@ class Swizzle(Node, Scriptable):
     def recast(self, old_bits: int, new_bits: int) -> Swizzle:
         return _cute_ffi_api.swizzle_recast(self, int(old_bits), int(new_bits))
 
+    def to_swizzle_mode(self) -> SwizzleMode:
+        return _cute_ffi_api.swizzle_to_swizzle_mode(self)
+
+    @staticmethod
+    def parse(text: str) -> Swizzle:
+        return _cute_ffi_api.swizzle_parse(text)
+
 
 @tvm_ffi.register_object("tl.cute.IntTuple")
 class IntTuple(Node, Scriptable):
@@ -76,6 +84,10 @@ class IntTuple(Node, Scriptable):
     def __rmul__(self, other: IntTupleLike) -> IntTuple:
         return _cute_ffi_api.int_tuple_mul(from_python(other), self)
 
+    @staticmethod
+    def parse(text: str) -> IntTuple:
+        return _cute_ffi_api.int_tuple_parse(text)
+
 
 @tvm_ffi.register_object("tl.cute.IntTupleConst")
 class IntTupleConst(IntTuple):
@@ -84,7 +96,7 @@ class IntTupleConst(IntTuple):
 
 @tvm_ffi.register_object("tl.cute.IntTuplePrimExpr")
 class IntTuplePrimExpr(IntTuple):
-    value: object
+    value: PrimExpr
 
 
 @tvm_ffi.register_object("tl.cute.IntTupleScaledBasis")
@@ -112,6 +124,12 @@ class ScaledBasis:
     @property
     def mode(self) -> tuple:
         return self._mode
+
+    def __mul__(self, other: IntTupleLike) -> PyIntTuple:
+        return to_python(from_python(self) * from_python(other))
+
+    def __rmul__(self, other: IntTupleLike) -> PyIntTuple:
+        return to_python(from_python(other) * from_python(self))
 
     def __repr__(self) -> str:
         return "@".join([str(self._value), *(str(m) for m in reversed(self._mode))])
@@ -149,9 +167,31 @@ class Layout(Node, Scriptable):
     def __call__(self, coord: IntTupleLike):
         return to_python(_cute_ffi_api.layout_eval(self, from_python(coord)))
 
+    def with_shape(self, shape: IntTupleLike) -> Layout:
+        return _cute_ffi_api.with_shape(self, from_python(shape))
+
+    @staticmethod
+    def parse(text: str) -> Layout:
+        return _cute_ffi_api.layout_parse(text)
+
     @staticmethod
     def from_tilelang(layout) -> Layout | None:
         return _cute_ffi_api.layout_from_tilelang(layout)
+
+    @staticmethod
+    def from_tilelang_hierarchical(layout) -> Layout | None:
+        return _cute_ffi_api.layout_from_tilelang_hierarchical(layout)
+
+    def to_tilelang(self):
+        from .layout import Layout as TileLangLayout  # circular at module scope
+
+        shape = [size(self[i]) for i in range(rank(self))]
+
+        def forward(*coords):
+            result = self(tuple(coords))
+            return list(result) if isinstance(result, tuple) else [result]
+
+        return TileLangLayout(shape, forward)
 
 
 def rank(layout: Layout) -> int:
@@ -178,25 +218,72 @@ def right_inverse(layout: Layout) -> Layout:
     return _cute_ffi_api.right_inverse(layout)
 
 
+def left_inverse(layout: Layout) -> Layout:
+    return _cute_ffi_api.left_inverse(layout)
+
+
 def composition(lhs: Layout, rhs: Layout) -> Layout:
     return _cute_ffi_api.composition(lhs, rhs)
 
 
-def make_layout(shape: PyIntTuple, stride=None) -> Layout:
+def filter(layout: Layout) -> Layout:  # noqa: A001 - mirrors CuTe `filter`
+    return _cute_ffi_api.filter(layout)
+
+
+def congruent(a: IntTupleLike, b: IntTupleLike) -> bool:
+    return bool(_cute_ffi_api.congruent(from_python(a), from_python(b)))
+
+
+def compatible(a: IntTupleLike, b: IntTupleLike) -> bool:
+    return bool(_cute_ffi_api.compatible(from_python(a), from_python(b)))
+
+
+def coshape(layout: Layout) -> PyIntTuple:
+    return to_python(_cute_ffi_api.coshape(layout))
+
+
+def cosize(layout: Layout) -> int:
+    return to_python(_cute_ffi_api.cosize(layout))
+
+
+def complement(layout: Layout, cotarget: int) -> Layout:
+    return _cute_ffi_api.complement(layout, int(cotarget))
+
+
+def logical_divide(layout: Layout, tiler: Layout) -> Layout:
+    return _cute_ffi_api.logical_divide(layout, tiler)
+
+
+def logical_product(block: Layout, tiler: Layout) -> Layout:
+    return _cute_ffi_api.logical_product(block, tiler)
+
+
+def tiled_product(block: Layout, tiler: Layout) -> Layout:
+    return _cute_ffi_api.tiled_product(block, tiler)
+
+
+def blocked_product(block: Layout, tiler: Layout) -> Layout:
+    return _cute_ffi_api.blocked_product(block, tiler)
+
+
+def make_layout(shape: IntTupleLike, stride=None) -> Layout:
+    # Concat: make_layout([layout0, layout1, ...])
+    if stride is None and isinstance(shape, (tuple, list)) and shape and all(isinstance(x, Layout) for x in shape):
+        return _cute_ffi_api.make_layout_concat(list(shape))
     if stride is None:
         return _cute_ffi_api.make_column_major_layout(from_python(shape))
     return _cute_ffi_api.make_layout(from_python(shape), from_python(stride))
 
 
-def make_column_major_layout(shape: PyIntTuple) -> Layout:
+def make_column_major_layout(shape: IntTupleLike) -> Layout:
     return _cute_ffi_api.make_column_major_layout(from_python(shape))
 
 
-def make_row_major_layout(shape: PyIntTuple) -> Layout:
+def make_row_major_layout(shape: IntTupleLike) -> Layout:
     return _cute_ffi_api.make_row_major_layout(from_python(shape))
 
 
-def make_identity_layout(shape: PyIntTuple) -> Layout:
+def make_identity_layout(shape: IntTupleLike) -> Layout:
     return _cute_ffi_api.make_identity_layout(from_python(shape))
 
 
@@ -210,11 +297,16 @@ class ComposedLayout(Node, Scriptable):
         return _cute_ffi_api.composed_layout_recast(self, int(old_bits), int(new_bits))
 
     @staticmethod
-    def from_tilelang(layout, buffer: BufferLikeType = None) -> ComposedLayout | None:
-        mode = _cute_ffi_api.composed_layout_from_tilelang(layout)
+    def from_tilelang(layout, buffer: BufferLikeType = None, least_b_bits: int | None = None) -> ComposedLayout | None:
+        mode = _cute_ffi_api.composed_layout_from_tilelang(layout, least_b_bits)
         if buffer is None or mode is None:
             return mode
         from tilelang.layout.swizzle import _get_buffer_info
 
         _, _, dtype = _get_buffer_info(buffer)
         return mode.recast(int(tvm.DataType(dtype).bits), 8)
+
+
+def restrict(layout: Layout, region: Sequence[Range]) -> tuple[PyIntTuple, Layout]:
+    offset, sublayout = _cute_ffi_api.restrict(layout, list(region))
+    return to_python(offset), sublayout

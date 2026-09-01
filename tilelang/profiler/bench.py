@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 from typing import Literal
 from collections.abc import Callable
 
 import torch
+
+logger = logging.getLogger(__name__)
 
 
 class suppress_stdout_stderr:
@@ -73,6 +76,8 @@ def do_bench(
     backend: Literal["event", "cupti", "cudagraph"] = "event",
     return_mode: Literal["min", "max", "mean", "median"] = "mean",
     device: int | torch.device | None = None,
+    cache_size: int = 256,
+    early_stop_baseline: float | None = None,
 ) -> float | list[float]:
     """Benchmark the runtime of a PyTorch function with L2 cache management.
 
@@ -95,6 +100,7 @@ def do_bench(
         device: Optional CUDA device to benchmark on. When provided, CUDA
             events, streams, cache buffers, and synchronizations are scoped to
             that device.
+        cache_size: L2 cache flush buffer size in MB (default: 256)
 
     Returns:
         Runtime in milliseconds (float) or list of quantile values if quantiles specified
@@ -115,6 +121,8 @@ def do_bench(
                 backend=backend,
                 return_mode=return_mode,
                 device_idx=device_idx,
+                cache_size=cache_size,
+                early_stop_baseline=early_stop_baseline,
             )
 
     return _do_bench_impl(
@@ -128,6 +136,8 @@ def do_bench(
         backend=backend,
         return_mode=return_mode,
         device_idx=None,
+        cache_size=cache_size,
+        early_stop_baseline=early_stop_baseline,
     )
 
 
@@ -170,16 +180,19 @@ def _do_bench_impl(
     backend: Literal["event", "cupti", "cudagraph"],
     return_mode: Literal["min", "max", "mean", "median"],
     device_idx: int | None,
+    cache_size: int,
+    early_stop_baseline: float | None = None,
 ) -> float | list[float]:
     # Initial function call and synchronization
     fn()
     _cuda_synchronize(device_idx)
 
-    # Create L2 cache flush buffer (256 MB)
+    # Create L2 cache flush buffer (`cache_size` MB)
     # Fast flush uses int32 (4 bytes), regular uses int8 (1 byte)
-    cache_size = int(256e6 // 4) if fast_flush else int(256e6)
+    cache_bytes = cache_size * 1024 * 1024
+    cache_numel = cache_bytes // 4 if fast_flush else cache_bytes
     cache_dtype = torch.int if fast_flush else torch.int8
-    cache = torch.empty(cache_size, dtype=cache_dtype, device=_cache_device(device_idx))
+    cache = torch.empty(cache_numel, dtype=cache_dtype, device=_cache_device(device_idx))
 
     # Estimate kernel runtime with 5 iterations
     start_event = torch.cuda.Event(enable_timing=True)
@@ -192,6 +205,17 @@ def _do_bench_impl(
     start_event.synchronize()
     end_event.synchronize()
     estimate_ms = start_event.elapsed_time(end_event) / 5
+
+    # Early stop: skip full benchmark if estimate exceeds baseline
+    if early_stop_baseline is not None and estimate_ms > early_stop_baseline:
+        logger.debug(
+            "Early stop: estimate_ms=%.3fms exceeds baseline=%.3fms, skipping full benchmark.",
+            estimate_ms,
+            early_stop_baseline,
+        )
+        if quantiles is not None:
+            return [estimate_ms] * len(quantiles)
+        return estimate_ms
 
     # Calculate warmup and repeat counts (minimum 1 iteration each)
     n_warmup = _n_warmup if _n_warmup > 0 else max(1, int(warmup / estimate_ms))

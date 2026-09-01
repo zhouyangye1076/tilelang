@@ -15,6 +15,7 @@ from tilelang.utils.language import (
     prim_expr_equal,
 )
 from tilelang.language.utils import (
+    _normalize_annotations,
     buffer_region_to_tile_region,
 )
 
@@ -37,6 +38,8 @@ def _gemm_impl(
 
     Returns a call_intrin handle for the given op key.
     """
+    if not (isinstance(k_pack, int) and not isinstance(k_pack, bool) and k_pack in (1, 2)):
+        raise ValueError(f"T.gemm k_pack must be an int equal to 1 or 2, got {k_pack!r}")
 
     def legalize_arguments(arg: BufferLikeType | tirx.Var) -> BufferLikeType:
         """Convert let-bound variables to their corresponding buffers.
@@ -50,6 +53,8 @@ def _gemm_impl(
         if isinstance(arg, tirx.Var) and T.has_let_value(arg):
             return T.get_let_value(arg).buffer
         return arg
+
+    annotations = _normalize_annotations(annotations)
 
     A = legalize_arguments(A)
     B = legalize_arguments(B)
@@ -65,44 +70,44 @@ def _gemm_impl(
     B_shape = retrieve_shape(B_region)
     C_shape = retrieve_shape(C_region)
 
-    A_stride = retrieve_stride(A_region)
-    B_stride = retrieve_stride(B_region)
-
-    assert len(C_shape) == 2, "current only support C as a 2D tensor"
+    assert len(C_shape) >= 2, "current only support C as a 2D or higher-order tensor"
     assert len(A_shape) >= 2, "current only support A as a 2D or higher-order tensor"
     assert len(B_shape) >= 2, "current only support B as a 2D or higher-order tensor"
-    if len(A_shape) > 2:
-        for i in range(len(A_shape) - 2):
-            assert A_shape[i] == 1, (
-                "current only support A as a 2D or higher-order tensor with the last two dimensions being the matrix dimensions"
-            )
-    if len(B_shape) > 2:
-        for i in range(len(B_shape) - 2):
-            assert B_shape[i] == 1, (
-                "current only support B as a 2D or higher-order tensor with the last two dimensions being the matrix dimensions"
+    for shape, name in ((A_shape, "A"), (B_shape, "B"), (C_shape, "C")):
+        for i in range(len(shape) - 2):
+            assert shape[i] == 1, (
+                f"current only support {name} as a 2D or higher-order tensor with the last two dimensions being the matrix dimensions"
             )
 
-    M, N = C_shape
+    M, N = C_shape[-2], C_shape[-1]
     M_A = A_shape[-1] if transpose_A else A_shape[-2]
     K = A_shape[-2] if transpose_A else A_shape[-1]
     N_B = B_shape[-2] if transpose_B else B_shape[-1]
     K_B = B_shape[-1] if transpose_B else B_shape[-2]
     assert prim_expr_equal(M_A, M), f"T.gemm M shape check failed: M_A = {M_A}, M_C = {M}"
     assert prim_expr_equal(K, K_B), f"T.gemm K shape check failed: K_A = {K}, K_B = {K_B}"
-    use_2cta = annotations is not None and annotations.get("use_2cta", 0)
+    use_2cta = annotations.get("use_2cta", 0)
     if use_2cta:
         # In 2CTA mode each CTA holds half of B along N, so N_B should be N // 2
         assert prim_expr_equal(N_B * 2, N), f"T.gemm N shape check failed for 2CTA: N_B = {N_B}, expected N_C / 2 = {N} / 2"
     else:
         assert prim_expr_equal(N_B, N), f"T.gemm N shape check failed: N_B = {N_B}, N_C = {N}"
 
+    for name, dim in (("M", M), ("N", N), ("K", K)):
+        if not isinstance(dim, tirx.IntImm):
+            raise ValueError(f"T.gemm requires static tile dimensions, but {name} is symbolic: {dim}")
+
+    # Deprecated: every lowering consumes the complete operand BufferRegions,
+    # so the serialized per-axis strides and final-axis offsets below are no
+    # longer read in-tree and are NOT validated (the historic
+    # ``A_offset[-2] == 0`` assertions are gone).  They are kept in the call
+    # protocol only for out-of-tree consumers of the GemmNode fields.
+    A_stride = retrieve_stride(A_region)
+    B_stride = retrieve_stride(B_region)
     stride_a = A_stride[-2]
     stride_b = B_stride[-2]
-
     A_offset = retrieve_offset(A_region)
     B_offset = retrieve_offset(B_region)
-    assert A_offset[-2] == 0, "The offset of the first dimension of A must be 0"
-    assert B_offset[-2] == 0, "The offset of the first dimension of B must be 0"
     offset_a = A_offset[-1]
     offset_b = B_offset[-1]
 
@@ -111,7 +116,7 @@ def _gemm_impl(
             f"mbar for tcgen5mma must be a tirx.Buffer or tirx.BufferLoad, but got {type(mbar)}"
         )
         mbar = to_buffer_region(mbar, access_type="rw")
-    C_coords = [r.min for r in C_region.region]
+    C_coords = [r.min for r in C_region.region[-2:]]
     # Convert BufferRegion to tl.region calls for arguments
     A_arg = buffer_region_to_tile_region(A_region, "r", [r for r in A_shape])
     B_arg = buffer_region_to_tile_region(B_region, "r", [r for r in B_shape])
@@ -156,6 +161,7 @@ def gemm(
     clear_accum: bool = False,
     k_pack: int = 1,
     mbar: BarrierType | None = None,
+    annotations: dict | None = None,
 ) -> tirx.PrimExpr:
     """TileLang GEMM operator.
 
@@ -176,9 +182,10 @@ def gemm(
         transpose_B (bool): Whether to transpose B. Defaults to False.
         policy (GemmWarpPolicy): GEMM warp partition policy.
         clear_accum (bool): Whether to clear the accumulator.
-        k_pack (int): Numbers of packed matrix cores, for ROCm only. Defaults to 1.
+        k_pack (int): Number of packed matrix cores, for ROCm only. Must be 1 or 2. Defaults to 1.
         mbar (BarrierType, i.e. Buffer | BufferLoad, or Var, optional): Mbarrier in Blackwell.
             Required when this GEMM lowers to TCGEN5MMA. Defaults to None.
+        annotations (Optional[dict]): Additional annotations.
 
     Returns:
         tirx.Call: A handle to the GEMM operation.
@@ -195,6 +202,7 @@ def gemm(
         k_pack,
         0,
         mbar,
+        annotations=annotations,
     )
 
 
@@ -206,6 +214,7 @@ def wgmma_gemm(
     transpose_B: bool = False,
     policy: GemmWarpPolicy = GemmWarpPolicy.Square,
     clear_accum: bool = False,
+    annotations: dict | None = None,
 ) -> tirx.PrimExpr:
     """Explicit Hopper WGMMA GEMM without an implicit wait.
 
@@ -230,6 +239,7 @@ def wgmma_gemm(
         1,
         -1,
         None,
+        annotations=annotations,
     )
 
 
@@ -242,8 +252,9 @@ def tcgen05_gemm(
     policy: GemmWarpPolicy = GemmWarpPolicy.Square,
     clear_accum: bool = False,
     *,
-    mbar: BarrierType,
+    mbar: BarrierType | None,
     use_2cta: bool = False,
+    annotations: dict | None = None,
 ) -> tirx.PrimExpr:
     """Explicit Blackwell TCGEN05 GEMM without an implicit wait.
 
@@ -252,6 +263,10 @@ def tcgen05_gemm(
     - it always requests the TCGEN5MMA lowering path
     - it never auto-emits an inlined `mbarrier_wait_parity`
 
+    ``mbar=None`` omits the completion arrival for an intermediate issue.  A
+    later TCGEN05 operation remains ordered in the same issue stream and may
+    publish the completion event for the whole sequence.
+
     When ``use_2cta=True``, the instruction is lowered to the 2CTA variant
     which requires ``cluster_dims`` to be ``(2,1,1)`` or ``(1,2,1)``.
 
@@ -259,7 +274,8 @@ def tcgen05_gemm(
     compilation fails instead of silently falling back to another GEMM path.
     """
 
-    ann = {"is_tcgen05": 1}
+    ann = _normalize_annotations(annotations)
+    ann["is_tcgen05"] = 1
     if use_2cta:
         ann["use_2cta"] = 1
     return _gemm_impl(
@@ -380,11 +396,12 @@ def tcgen05_gemm_blockscaled(
     else:
         assert prim_expr_equal(N_B, N), f"T.tcgen05_gemm_blockscaled N shape check failed: N_B = {N_B}, N_C = {N}"
 
+    # Deprecated: kept in the call protocol only for out-of-tree consumers;
+    # not read or validated in-tree.
     A_stride = retrieve_stride(A_region)
     B_stride = retrieve_stride(B_region)
     stride_a = A_stride[-2]
     stride_b = B_stride[-2]
-
     A_offset = retrieve_offset(A_region)
     B_offset = retrieve_offset(B_region)
     offset_a = A_offset[-1]
@@ -442,6 +459,124 @@ def tcgen05_gemm_blockscaled(
     )
 
 
+def mma_gemm_blockscaled(
+    A: BufferLikeType,
+    B: BufferLikeType,
+    C: BufferLikeType,
+    SFA: BufferLikeType,
+    SFB: BufferLikeType,
+    transpose_A: bool = False,
+    transpose_B: bool = False,
+    policy: GemmWarpPolicy = GemmWarpPolicy.Square,
+    clear_accum: bool = False,
+    *,
+    k_start: int | tirx.PrimExpr,
+    sf_a_granularity_k: int,
+    sf_b_granularity_k: int,
+    sf_layout: str | None = None,
+) -> tirx.PrimExpr:
+    """Explicit SM120 warp-level block-scaled MMA GEMM.
+
+    This API follows the same scale-factor model as
+    ``T.tcgen05_gemm_blockscaled``: users pass the scale tensors, logical
+    ``k_start``, and K granularity, while the lowering derives the low-level
+    scale addressing. Unlike TCGEN05, this path is synchronous warp-level
+    ``mma.sync`` and does not use tensor memory or mbarriers.
+
+    The current supported instruction is SM120 NVF4:
+    ``m16n8k64.kind::mxf4nvf4.block_scale.scale_vec::4X`` with E2M1 operands,
+    FP32 accumulation, and UE4M3 scale factors.
+    """
+
+    ann = {
+        "sf_a_granularity_k": int(sf_a_granularity_k),
+        "sf_b_granularity_k": int(sf_b_granularity_k),
+    }
+    if sf_layout is not None:
+        ann["sf_layout"] = sf_layout
+
+    def legalize(arg):
+        if isinstance(arg, tirx.Var) and T.has_let_value(arg):
+            return T.get_let_value(arg).buffer
+        return arg
+
+    A = legalize(A)
+    B = legalize(B)
+    C = legalize(C)
+    SFA = legalize(SFA)
+    SFB = legalize(SFB)
+
+    A_region = to_buffer_region(A)
+    B_region = to_buffer_region(B)
+    C_region = to_buffer_region(C)
+    SFA_region = to_buffer_region(SFA)
+    SFB_region = to_buffer_region(SFB)
+
+    A_shape = retrieve_shape(A_region)
+    B_shape = retrieve_shape(B_region)
+    C_shape = retrieve_shape(C_region)
+
+    assert len(C_shape) == 2, "current only support C as a 2D tensor"
+    assert len(A_shape) >= 2, "current only support A as a 2D or higher-order tensor"
+    assert len(B_shape) >= 2, "current only support B as a 2D or higher-order tensor"
+
+    M, N = C_shape
+    M_A = A_shape[-1] if transpose_A else A_shape[-2]
+    K = A_shape[-2] if transpose_A else A_shape[-1]
+    N_B = B_shape[-2] if transpose_B else B_shape[-1]
+    K_B = B_shape[-1] if transpose_B else B_shape[-2]
+    assert prim_expr_equal(M_A, M), f"T.mma_gemm_blockscaled M shape check failed: M_A = {M_A}, M_C = {M}"
+    assert prim_expr_equal(K, K_B), f"T.mma_gemm_blockscaled K shape check failed: K_A = {K}, K_B = {K_B}"
+    assert prim_expr_equal(N_B, N), f"T.mma_gemm_blockscaled N shape check failed: N_B = {N_B}, N_C = {N}"
+
+    A_stride = retrieve_stride(A_region)
+    B_stride = retrieve_stride(B_region)
+    A_offset = retrieve_offset(A_region)
+    B_offset = retrieve_offset(B_region)
+    stride_a = A_stride[-2]
+    stride_b = B_stride[-2]
+    offset_a = A_offset[-1]
+    offset_b = B_offset[-1]
+    C_coords = [r.min for r in C_region.region]
+
+    A_arg = buffer_region_to_tile_region(A_region, "r", [r for r in A_shape])
+    B_arg = buffer_region_to_tile_region(B_region, "r", [r for r in B_shape])
+    C_arg = buffer_region_to_tile_region(C_region, "rw", [r for r in C_shape])
+    SFA_arg = buffer_region_to_tile_region(SFA_region, "r", list(retrieve_shape(SFA_region)))
+    SFB_arg = buffer_region_to_tile_region(SFB_region, "r", list(retrieve_shape(SFB_region)))
+
+    if not isinstance(k_start, tirx.PrimExpr):
+        k_start = tirx.const(k_start, dtype="int32")
+
+    return tirx.call_intrin(
+        "handle",
+        tirx.op.Op.get("tl.tileop.gemm"),
+        A_arg,
+        B_arg,
+        C_arg,
+        transpose_A,
+        transpose_B,
+        M,
+        N,
+        K,
+        policy,
+        clear_accum,
+        stride_a,
+        stride_b,
+        offset_a,
+        offset_b,
+        1,  # k_pack
+        0,  # wg_wait
+        tirx.const(0, dtype="int32"),  # no mbarrier for synchronous mma.sync
+        C_coords[0],
+        C_coords[1],
+        SFA_arg,
+        SFB_arg,
+        k_start,
+        annotations=ann,
+    )
+
+
 def make_blockscaled_gemm_layout(
     C: BufferLikeType,
     A: BufferLikeType,
@@ -485,6 +620,8 @@ def make_blockscaled_gemm_layout(
         warp_col_tiles=N,
         chunk=K,
     )
+    # Block-scaled GEMM is 1CTA dense (no .ws), matching _lower_blockscaled.
+    emitter.get_tcgen5_mma_meta(M, N, K, disable_2cta=True, disable_ws=True)
 
     c_buf = C_region.buffer if isinstance(C_region, tirx.BufferRegion) else C
     return emitter.make_mma_store_layout(c_buf)

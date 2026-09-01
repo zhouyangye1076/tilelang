@@ -5,9 +5,13 @@
 
 #include "cute_layout.h"
 #include "layout.h"
+#include "utils.h"
 
 #include "support/check.h"
 #include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <optional>
@@ -61,17 +65,35 @@ Swizzle Swizzle::Recast(int old_bits, int new_bits) const {
   ICHECK(n != nullptr) << "Recast on a null Swizzle";
   if (!n->IsSwizzled())
     return Swizzle::Identity();
-  // Reinterpreting the element size scales every address by old_bits/new_bits,
-  // so bit positions shift by log2(old_bits) - log2(new_bits). Element sizes
-  // must be powers of two for this to be a clean bit shift.
   int old_log = Log2Exact(old_bits);
   int new_log = Log2Exact(new_bits);
   ICHECK(old_log >= 0 && new_log >= 0)
       << "Recast expects power-of-two element sizes, got " << old_bits << " -> "
       << new_bits;
-  int m_base = n->m_base + (old_log - new_log);
-  ICHECK(m_base >= 0) << "Recast produced negative m_base: " << m_base;
-  return Swizzle(n->b_bits, m_base, n->s_shift);
+  // Mirror CuTe recast_layout(Swizzle<B,M,S>): new>=old => upcast<new/old>
+  // (NewM = M - log2N; clamp via B if negative); new<old => downcast<old/new>
+  // (M + log2N).
+  if (new_bits >= old_bits) {
+    int new_m = n->m_base - (new_log - old_log);
+    if (new_m >= 0)
+      return Swizzle(n->b_bits, new_m, n->s_shift);
+    return Swizzle(std::max(n->b_bits + new_m, 0), 0, n->s_shift);
+  }
+  return Swizzle(n->b_bits, n->m_base + (old_log - new_log), n->s_shift);
+}
+
+Swizzle Swizzle::Parse(const ffi::String &text) {
+  std::string s(text);
+  int b_bits, m_base, s_shift;
+  ICHECK_EQ(std::sscanf(s.c_str(), "Sw<%d,%d,%d>", &b_bits, &m_base, &s_shift),
+            3)
+      << "Swizzle text must be 'Sw<b,m,s>', got '" << s << "'";
+  return Swizzle(b_bits, m_base, s_shift);
+}
+
+void Swizzle::Print(std::ostream &os) const {
+  os << "Sw<" << (*this)->b_bits << "," << (*this)->m_base << ","
+     << (*this)->s_shift << ">";
 }
 
 IntTuple::IntTuple(int64_t value) {
@@ -102,6 +124,121 @@ IntTuple IntTuple::operator[](int64_t index) const {
   // A scalar leaf has rank 1 and [0] returns itself.
   ICHECK(index == 0) << "Leaf index out of range: " << index << " vs 0";
   return *this;
+}
+
+namespace {
+
+// Recursive-descent parser for the CuTe IntTuple spelling emitted by
+// IntTuple::Print: nested "(a,b,...)" tuples, decimal integer leaves, and
+// scaled bases "v@m@..." with the mode path innermost-first (E<1,0> is
+// spelled 1@0@1), exactly inverting the printer. Whitespace is free.
+class IntTupleParser {
+public:
+  explicit IntTupleParser(const std::string &text) : text_(text) {}
+
+  IntTuple Parse() {
+    IntTuple result = ParseTerm();
+    SkipSpace();
+    ICHECK_EQ(pos_, text_.size()) << "Trailing characters in IntTuple text: '"
+                                  << text_.substr(pos_) << "'";
+    return result;
+  }
+
+  IntTuple ParseTerm() {
+    SkipSpace();
+    IntTuple value;
+    if (Peek() == '(') {
+      ++pos_;
+      Array<IntTuple> fields;
+      SkipSpace();
+      while (Peek() != ')') {
+        fields.push_back(ParseTerm());
+        SkipSpace();
+        if (Peek() == ',') {
+          ++pos_;
+        } else {
+          ICHECK_EQ(Peek(), ')') << "Expected ',' or ')' at position " << pos_
+                                 << " of '" << text_ << "'";
+        }
+        SkipSpace();
+      }
+      ++pos_;
+      value = IntTupleTuple(std::move(fields));
+    } else {
+      value = ParseInt();
+    }
+    // A scaled basis: value@m@... with the path innermost-first.
+    SkipSpace();
+    if (Peek() != '@')
+      return value;
+    std::vector<int64_t> path;
+    while (Peek() == '@') {
+      ++pos_;
+      path.push_back(ParseInt());
+      SkipSpace();
+    }
+    // The printed path is reversed (innermost-first); restore outer-first.
+    return value * E(Array<int64_t>(path.rbegin(), path.rend()));
+  }
+
+private:
+  char Peek() const { return pos_ < text_.size() ? text_[pos_] : '\0'; }
+
+  void SkipSpace() {
+    while (pos_ < text_.size() && std::isspace(text_[pos_]))
+      ++pos_;
+  }
+
+  int64_t ParseInt() {
+    SkipSpace();
+    size_t start = pos_;
+    if (Peek() == '-')
+      ++pos_;
+    while (pos_ < text_.size() && std::isdigit(text_[pos_]))
+      ++pos_;
+    ICHECK_GT(pos_, start + (text_[start] == '-' ? 1 : 0))
+        << "Expected an integer at position " << start << " of '" << text_
+        << "'";
+    return std::stoll(text_.substr(start, pos_ - start));
+  }
+
+  const std::string &text_;
+  size_t pos_{0};
+};
+
+} // namespace
+
+IntTuple IntTuple::Parse(const ffi::String &text) {
+  std::string s(text);
+  return IntTupleParser(s).Parse();
+}
+
+void IntTuple::Print(std::ostream &os) const {
+  if (const auto *c = as<IntTupleConstNode>()) {
+    os << c->value;
+    return;
+  }
+  if (const auto *e = as<IntTuplePrimExprNode>()) {
+    os << e->value;
+    return;
+  }
+  if (const auto *b = as<IntTupleScaledBasisNode>()) {
+    // CuTe scaled-basis spelling value@m@...: the mode path prints
+    // innermost-first (CuTe's E<...> print order), e.g. E<1,0> -> 1@0@1.
+    b->value.Print(os);
+    for (auto it = b->basis.rbegin(); it != b->basis.rend(); ++it)
+      os << "@" << *it;
+    return;
+  }
+  const auto *a = as<IntTupleTupleNode>();
+  ICHECK(a != nullptr) << "IntTuple::Print on an unknown IntTuple kind";
+  os << "(";
+  for (size_t i = 0; i < a->fields.size(); ++i) {
+    if (i > 0)
+      os << ",";
+    a->fields[i].Print(os);
+  }
+  os << ")";
 }
 
 namespace {
@@ -201,6 +338,10 @@ IntTuple CompactColMajor(const IntTuple &shape, IntTuple &acc) {
       out.push_back(CompactColMajor(shape[i], acc));
     return IntTupleTuple(out);
   }
+  // A static size-1 mode takes stride 0 (CuTe compact, stride.hpp:302) and
+  // leaves the running product untouched.
+  if (IsConst(shape) && AsConst(shape) == 1)
+    return IntTuple(int64_t(0));
   IntTuple stride = acc;
   acc = MulLeaf(acc, shape);
   return stride;
@@ -222,6 +363,9 @@ IntTuple CompactRowMajor(const IntTuple &shape, IntTuple &acc) {
       out.Set(i, CompactRowMajor(shape[i], acc));
     return IntTupleTuple(out);
   }
+  // A static size-1 mode takes stride 0 (CuTe compact, stride.hpp:302).
+  if (IsConst(shape) && AsConst(shape) == 1)
+    return IntTuple(int64_t(0));
   IntTuple stride = acc;
   acc = MulLeaf(acc, shape);
   return stride;
@@ -311,6 +455,23 @@ IntTuple operator+(const IntTuple &a, const IntTuple &b) {
 }
 
 IntTuple operator*(const IntTuple &a, const IntTuple &b) {
+  bool ba = IsScaledBasis(a), bb = IsScaledBasis(b);
+  ICHECK(!(ba && bb)) << "Two ScaledBasis leaves cannot multiply";
+  // A ScaledBasis multiplies into its scale (CuTe arithmetic_tuple.hpp
+  // operator*: a * E<Ns...>{v} == E<Ns...>{a * v}) with no special case for
+  // zero -- 0 * E<1> is the basis term 0@1, not the plain additive identity
+  // (only ArithmeticTuple ADDITION has C<0> shortcuts).  The recursion
+  // distributes a tuple peer over its leaves ((2,3) * E<1> == (2@1, 3@1)),
+  // an extension beyond CuTe (which only defines scalar peers).
+  if (ba || bb) {
+    const IntTuple &basis = ba ? a : b;
+    const IntTuple &peer = ba ? b : a;
+    Array<int64_t> path = BasisPath(basis);
+    IntTuple scale = BasisValue(basis);
+    return TransformLeaf(peer, [&](const IntTuple &leaf) -> IntTuple {
+      return IntTuple(IntTupleScaledBasis(MulLeaf(scale, leaf), path));
+    });
+  }
   if (IsTuple(a) || IsTuple(b)) {
     int64_t ra = Rank(a), rb = Rank(b);
     ICHECK_EQ(ra, rb) << "Must have the same rank";
@@ -320,12 +481,6 @@ IntTuple operator*(const IntTuple &a, const IntTuple &b) {
     }
     return IntTupleTuple(std::move(out));
   }
-  bool ba = IsScaledBasis(a), bb = IsScaledBasis(b);
-  ICHECK(!(ba && bb)) << "Two ScaledBasis leaves cannot multiply";
-  if (ba)
-    return IntTupleScaledBasis(MulLeaf(BasisValue(a), b), BasisPath(a));
-  if (bb)
-    return IntTupleScaledBasis(MulLeaf(a, BasisValue(b)), BasisPath(b));
   return MulLeaf(a, b);
 }
 
@@ -393,6 +548,47 @@ bool Congruent(const IntTuple &a, const IntTuple &b) {
     if (!Congruent(a[i], b[i]))
       return false;
   return true;
+}
+
+bool Compatible(const IntTuple &a, const IntTuple &b) {
+  if (IsTuple(a) && IsTuple(b)) {
+    int64_t n = Rank(a);
+    if (Rank(b) != n)
+      return false;
+    for (int64_t i = 0; i < n; ++i) {
+      if (!Compatible(a[i], b[i]))
+        return false;
+    }
+    return true;
+  }
+  if (IsTuple(a))
+    return false;
+
+  // Shapes have integral leaves.  A ScaledBasis is meaningful in a stride,
+  // but it is not a shape terminal and cannot participate in compatibility.
+  if ((!IsConst(a) && !IsPrimExpr(a)) ||
+      FoldLeaves(b, false, [](bool invalid, const IntTuple &leaf) {
+        return invalid || (!IsConst(leaf) && !IsPrimExpr(leaf));
+      })) {
+    return false;
+  }
+
+  IntTuple b_size = Product(b);
+  if (IsConst(a) && IsConst(b_size))
+    return AsConst(a) == AsConst(b_size);
+
+  // CuTe compares integral terminals by value, not by expression identity.
+  // Use the dynamic terminal's dtype for a constant peer and let Analyzer
+  // prove algebraically equivalent expressions (for example n + n == 2*n).
+  DataType dtype =
+      IsPrimExpr(a) ? AsPrimExpr(a)->dtype : AsPrimExpr(b_size)->dtype;
+  if (IsPrimExpr(a) && IsPrimExpr(b_size) &&
+      AsPrimExpr(a)->dtype != AsPrimExpr(b_size)->dtype) {
+    return false;
+  }
+  arith::Analyzer analyzer;
+  return analyzer.CanProveEqual(AsConstOrPrimExpr(a, dtype),
+                                AsConstOrPrimExpr(b_size, dtype));
 }
 
 Layout::Layout(Array<int64_t> shape, Array<int64_t> stride) {
@@ -488,8 +684,9 @@ IntTuple Crd2Idx(const IntTuple &coord, const IntTuple &shape,
     }
     return acc;
   }
-  // Scalar coord, scalar shape, scalar stride: c * d (operator* keeps a
-  // ScaledBasis stride's basis, yielding a coordinate term).
+  // Scalar coord, scalar shape, scalar stride: c * d. operator* keeps a
+  // zero product on its basis (0@i, like CuTe), which is what pads the
+  // coordinate sum to full rank: E<0>{c} + E<1>{0} == (c, 0).
   return coord * stride;
 }
 
@@ -553,7 +750,13 @@ Layout BwCoalesce(const IntTuple &fsh, const IntTuple &fst, IntTuple front_sh,
   }
   prepend(front_sh, front_st);
   if (res_sh.size() == 1 && IsConst(res_sh[0]) && AsConst(res_sh[0]) == 1)
-    return Layout(Array<int64_t>{1}, Array<int64_t>{0});
+    return Layout(IntTuple(int64_t(1)), IntTuple(int64_t(0)));
+  // CuTe bw_coalesce returns Layout<NewShape,NewStride> with a SCALAR NewShape
+  // when a single mode survives (it only builds a tuple via prepend on >=2
+  // modes). Mirror that: a one-mode result is scalar-shaped, not a 1-tuple, so
+  // logical_divide/complement stay flat and congruent matches CuTe.
+  if (res_sh.size() == 1)
+    return Layout(res_sh[0], res_st[0]);
   return Layout(Array<IntTuple>(res_sh.begin(), res_sh.end()),
                 Array<IntTuple>(res_st.begin(), res_st.end()));
 }
@@ -626,9 +829,52 @@ Layout RightInverse(const Layout &layout) {
   return Coalesce(Layout(out_sh, out_st));
 }
 
+Layout LeftInverse(const Layout &layout) {
+  // CuTe left_inverse (layout.hpp:1324): coalesce, sort the modes by stride,
+  // and divide successive strides.  Each emitted mode's shape is the ratio
+  // stride / size-so-far -- a serialized gap folds INTO the mode covering it
+  // -- and its stride is the sorted mode's position in the flattened domain
+  // (the exclusive prefix product), with a leading stride-0 slot absorbing
+  // everything below the smallest stride.  Stride-0 (broadcast) modes are
+  // skipped; the largest-stride mode contributes its full extent last.
+  Layout flat = Coalesce(layout);
+  IntTuple fsh = Flatten(flat->shape), fst = Flatten(flat->stride);
+  int64_t r = Rank(fsh);
+  std::vector<int64_t> order, preprod(r, 1);
+  int64_t acc = 1;
+  for (int64_t i = 0; i < r; ++i) {
+    ICHECK(IsConst(fsh[i]) && IsConst(fst[i]))
+        << "LeftInverse requires static shapes and strides, got " << flat;
+    preprod[i] = acc;
+    acc *= AsConst(fsh[i]);
+    order.push_back(i);
+  }
+  // stable_sort: ties (several stride-0 broadcast modes) keep their mode
+  // order, so the result is a pure function of the input on every platform
+  // (std::sort's tie order is implementation-defined).
+  std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
+    return AsConst(fst[a]) < AsConst(fst[b]);
+  });
+  Array<IntTuple> out_sh;
+  Array<IntTuple> out_st{IntTuple(int64_t(0))};
+  int64_t covered = 1; // product of the emitted ratios == last stride
+  for (int64_t k = 0; k < r; ++k) {
+    int64_t d = AsConst(fst[order[k]]);
+    if (d == 0)
+      continue;
+    ICHECK(d % covered == 0)
+        << "LeftInverse divisibility condition: stride " << d
+        << " is not a multiple of the covered extent " << covered;
+    out_sh.push_back(d / covered);
+    out_st.push_back(preprod[order[k]]);
+    covered = d;
+  }
+  out_sh.push_back(fsh[order[r - 1]]);
+  return Coalesce(Layout(IntTupleTuple(out_sh), IntTupleTuple(out_st)));
+}
+
 namespace {
 
-int64_t Abs(int64_t v) { return v < 0 ? -v : v; }
 int64_t Signum(int64_t v) { return (v > 0) - (v < 0); }
 int64_t CeilDiv(int64_t a, int64_t b) { return (a + b - 1) / b; }
 
@@ -794,9 +1040,9 @@ Layout CompositionImpl(const IntTuple &lhs_shape, const IntTuple &lhs_stride,
         << ", curr_shape=" << curr_shape;
     // How much of this lhs mode the current stride spans, and the stride left
     // over for the next mode.
-    int64_t next_shape = CeilDiv(curr_shape, Abs(rest_stride));
+    int64_t next_shape = CeilDiv(curr_shape, std::abs(rest_stride));
     int64_t next_stride =
-        CeilDiv(Abs(rest_stride), curr_shape) * Signum(rest_stride);
+        CeilDiv(std::abs(rest_stride), curr_shape) * Signum(rest_stride);
     if (next_shape == 1 || rest_shape == 1) {
       rest_stride = next_stride; // nothing lands in this mode; carry on.
     } else {
@@ -854,6 +1100,231 @@ Layout Take(const Layout &layout, int64_t n) {
   return Layout(std::move(shape), std::move(stride));
 }
 
+Layout Filter(const Layout &layout) {
+  // CuTe filter = coalesce(filter_zeros): a constant-0-stride mode becomes
+  // size-1 (then dropped by coalesce). Dynamic/ScaledBasis modes pass through.
+  IntTuple fsh = Flatten(layout->shape), fst = Flatten(layout->stride);
+  Array<IntTuple> out_sh, out_st;
+  for (int64_t i = 0, r = Rank(fsh); i < r; ++i) {
+    out_sh.push_back(IsZeroLeaf(fst[i]) ? IntTuple(int64_t(1)) : fsh[i]);
+    out_st.push_back(fst[i]);
+  }
+  return Coalesce(Layout(out_sh, out_st));
+}
+
+IntTuple Coshape(const Layout &layout) {
+  // CuTe coshape (layout.hpp:649):
+  //   m1_shapes   = transform_leaf(shape,  s => s - 1)
+  //   abs_strides = transform_leaf(stride, abs)
+  //   co_coord    = as_arithmetic_tuple(inner_product(m1_shapes, abs_strides))
+  //   coshape     = transform_leaf(co_coord, c => c + 1)
+  // The inner product's ArithmeticTuple sum is our operator+, so ScaledBasis
+  // strides accumulate per coordinate axis: coshape((128,32):(1@0,1@1)) ==
+  // (128,32); plain strides sum into one scalar extent.
+  IntTuple m1_shapes = TransformLeaf(layout->shape, [](const IntTuple &s) {
+    return IntTuple(AddLeaf(s, IntTuple(int64_t(-1))));
+  });
+  IntTuple abs_strides =
+      TransformLeaf(layout->stride, [](const IntTuple &d) -> IntTuple {
+        if (IsScaledBasis(d)) {
+          IntTuple v = BasisValue(d);
+          IntTuple abs_v = IsConst(v) ? IntTuple(std::abs(AsConst(v)))
+                                      : IntTuple(tvm::abs(AsPrimExpr(v)));
+          return IntTupleScaledBasis(abs_v, BasisPath(d));
+        }
+        return IsConst(d) ? IntTuple(std::abs(AsConst(d)))
+                          : IntTuple(tvm::abs(AsPrimExpr(d)));
+      });
+  IntTuple co_coord =
+      FoldLeaves(m1_shapes * abs_strides, IntTuple(int64_t(0)),
+                 [](IntTuple acc, const IntTuple &term) { return acc + term; });
+  return TransformLeaf(co_coord, [](const IntTuple &c) {
+    return IntTuple(AddLeaf(c, IntTuple(int64_t(1))));
+  });
+}
+
+IntTuple Cosize(const Layout &layout) {
+  // CuTe cosize = size(coshape(layout)).
+  return Product(Coshape(layout));
+}
+
+namespace {
+
+// ceil_div of two scalar leaves; constant when both are, else a PrimExpr.
+IntTuple CeilDivLeaf(const IntTuple &a, const IntTuple &b) {
+  if (IsConst(a) && IsConst(b))
+    return IntTuple(CeilDiv(AsConst(a), AsConst(b)));
+  DataType dt = IsPrimExpr(a) ? AsPrimExpr(a)->dtype : AsPrimExpr(b)->dtype;
+  return IntTuple(
+      tvm::floordiv(AsConstOrPrimExpr(a, dt) + AsConstOrPrimExpr(b, dt) - 1,
+                    AsConstOrPrimExpr(b, dt)));
+}
+
+// Static port of CuTe detail::complement (layout.hpp:1176-1227). `shapes`/
+// `strides` are the FILTERED flat modes (no stride-0, no size-1); `cotarget` is
+// the codomain size to fill. Sort-and-fold: repeatedly take the smallest
+// remaining stride, emit the gap below it as a mode, advance past it.
+Layout ComplementStatic(std::vector<int64_t> shapes,
+                        std::vector<int64_t> strides, int64_t cotarget) {
+  int64_t R = static_cast<int64_t>(shapes.size());
+  if (R == 0) // Fully-trivial layout: complement is the whole [0, cotarget).
+    return Coalesce(Layout(Array<int64_t>{cotarget}, Array<int64_t>{1}));
+  Array<int64_t> out_sh, out_st;
+  int64_t run = 1; // running stride
+  for (int64_t i = 0; i < R - 1; ++i) {
+    auto min_it = std::min_element(strides.begin(), strides.end());
+    int64_t min_idx = min_it - strides.begin(), min_stride = *min_it;
+    int64_t new_shape = min_stride / run;
+    ICHECK(new_shape != 0) << "Non-injective layout detected in complement";
+    out_sh.push_back(new_shape);
+    out_st.push_back(run);
+    run = min_stride * shapes[min_idx];
+    shapes.erase(shapes.begin() + min_idx);
+    strides.erase(strides.begin() + min_idx);
+  }
+  // Last shape mode, then the rest mode filling up to cotarget.
+  int64_t new_shape = strides[0] / run;
+  ICHECK(new_shape != 0) << "Non-injective layout detected in complement";
+  out_sh.push_back(new_shape);
+  out_st.push_back(run);
+  int64_t last_stride = strides[0] * shapes[0];
+  out_sh.push_back(CeilDiv(cotarget, last_stride));
+  out_st.push_back(last_stride);
+  return Coalesce(Layout(out_sh, out_st));
+}
+
+// CuTe detail::complement for a single filtered rank-1 mode (s):(d),
+// specialized to R==1 (fold body runs zero times), with possibly-dynamic
+// shape/stride:
+//   coalesce( (d, ceil_div(cotarget, d*s)) : (1, d*s) ).
+Layout ComplementRank1(const IntTuple &shape, const IntTuple &stride,
+                       int64_t cotarget) {
+  ICHECK(!IsTuple(stride) && !IsScaledBasis(stride))
+      << "Complement requires a scalar stride, got " << stride;
+  IntTuple ds = MulLeaf(stride, shape);
+  return Coalesce(
+      Layout(Array<IntTuple>{stride, CeilDivLeaf(IntTuple(cotarget), ds)},
+             Array<IntTuple>{IntTuple(int64_t(1)), ds}));
+}
+
+} // namespace
+
+Layout Complement(const Layout &layout, int64_t cotarget) {
+  Layout f = Filter(layout); // flat (Coalesce output).
+  IntTuple fsh = Flatten(f->shape), fst = Flatten(f->stride);
+  // Drop the residual (1):(0) Coalesce/Filter leaves for an empty layout.
+  std::vector<IntTuple> sh, st;
+  bool all_const = true;
+  for (int64_t i = 0, r = Rank(fsh); i < r; ++i) {
+    if (IsConst(fsh[i]) && AsConst(fsh[i]) == 1 && IsZeroLeaf(fst[i]))
+      continue;
+    sh.push_back(fsh[i]);
+    st.push_back(fst[i]);
+    all_const &= IsConst(fsh[i]) && IsConst(fst[i]);
+  }
+  int64_t R = static_cast<int64_t>(sh.size());
+  if (all_const) {
+    std::vector<int64_t> ci_sh, ci_st;
+    for (int64_t i = 0; i < R; ++i) {
+      ci_sh.push_back(AsConst(sh[i]));
+      ci_st.push_back(AsConst(st[i]));
+    }
+    return ComplementStatic(std::move(ci_sh), std::move(ci_st), cotarget);
+  }
+  // Dynamic strides can't be stride-ordered, so CuTe only supports rank-1
+  // (layout.hpp:1187-1189: static_assert(R == 1 || is_static<Stride>)).
+  ICHECK(R == 1) << "Dynamic-stride complement only for rank-1 layouts "
+                    "(mirrors CuTe static_assert); got rank "
+                 << R;
+  return ComplementRank1(sh[0], st[0], cotarget);
+}
+
+Layout Complement(const Layout &layout) {
+  IntTuple cs = Cosize(Filter(layout));
+  ICHECK(IsConst(cs)) << "single-argument Complement needs a static cosize "
+                         "(its codomain target), got "
+                      << cs;
+  return Complement(layout, AsConst(cs));
+}
+
+Layout LogicalDivide(const Layout &layout, const Layout &tiler) {
+  // CuTe 2-arg logical_divide (layout.hpp:1559-1562):
+  //   composition(layout, make_layout(tiler, complement(tiler,
+  //   size(coalesce(layout))))).
+  // Result is rank-2: mode 0 the tile, mode 1 the rest. The cotarget
+  // size(coalesce(layout)) must be static; `layout`'s strides may be dynamic.
+  IntTuple sz = Size(Coalesce(layout));
+  ICHECK(IsConst(sz)) << "LogicalDivide needs a static layout size (the "
+                         "complement cotarget), got "
+                      << sz;
+  Layout comp = Complement(tiler, AsConst(sz));
+  return Composition(layout, MakeLayout({tiler, comp}));
+}
+
+Layout LogicalProduct(const Layout &block, const Layout &tiler) {
+  // CuTe 2-arg logical_product (layout.hpp:1653-1656):
+  //   make_layout(block,
+  //               composition(complement(block,
+  //                                      size(block) * cosize(tiler)),
+  //                           tiler)).
+  // Like the C++ CuTe operation, this is the rank-2 primitive.  Higher-level
+  // zipped/tiled products only rearrange its profile.
+  IntTuple block_size = Size(block);
+  IntTuple tiler_cosize = Cosize(tiler);
+  ICHECK(IsConst(block_size) && IsConst(tiler_cosize))
+      << "LogicalProduct needs a static block size and tiler cosize, got "
+      << block_size << " and " << tiler_cosize;
+  int64_t cotarget = AsConst(block_size) * AsConst(tiler_cosize);
+  Layout rest = Composition(Complement(block, cotarget), tiler);
+  return MakeLayout({block, rest});
+}
+
+Layout TiledProduct(const Layout &block, const Layout &tiler) {
+  // A Layout tiler is atomic to CuTe's zip2_by, so zipped_product is the same
+  // rank-2 result as logical_product.  tiled_product unpacks the actual second
+  // mode, whose profile need only be compatible with the tiler: complement can
+  // split one tiler mode into several residual modes.  Slicing with
+  // repeat<R1>(_) leaves a rank-1 second mode untouched (repeat<1>(_) is _),
+  // so only rank >= 2 unpacks.
+  Layout product = LogicalProduct(block, tiler);
+  Layout rest = product[1];
+  if (Rank(rest) == 1)
+    return product;
+  Array<Layout> modes{product[0]};
+  for (int64_t i = 0, r = Rank(rest); i < r; ++i) {
+    modes.push_back(rest[i]);
+  }
+  return MakeLayout(modes);
+}
+
+Layout BlockedProduct(const Layout &block, const Layout &tiler) {
+  // CuTe blocked_product (layout.hpp:1726-1742):
+  //   R = max(rank(block), rank(tiler))
+  //   zip(get<0>(r), get<1>(r)) with r = logical_product(append<R>(block),
+  //                                                      append<R>(tiler)).
+  // Mode i of the result is ((block_i, rest_i)), so a flat per-mode coordinate
+  // splits into (within-block, block-index) by the ordinary idx2crd rule.
+  Layout scalar(1, 0);
+  int64_t rb = Rank(block), rt = Rank(tiler);
+  int64_t r = std::max(rb, rt);
+  Array<Layout> block_modes, tiler_modes;
+  for (int64_t i = 0; i < r; ++i) {
+    block_modes.push_back(i < rb ? block[i] : scalar);
+    tiler_modes.push_back(i < rt ? tiler[i] : scalar);
+  }
+  Layout product =
+      LogicalProduct(MakeLayout(block_modes), MakeLayout(tiler_modes));
+  Layout padded = product[0], rest = product[1];
+  // Composition against the padded tiler keeps one rest mode per tiler mode.
+  ICHECK_EQ(Rank(rest), r) << "BlockedProduct: rest profile " << rest->shape
+                           << " does not match the tiler rank " << r;
+  Array<Layout> modes;
+  for (int64_t i = 0; i < r; ++i) {
+    modes.push_back(MakeLayout({padded[i], rest[i]}));
+  }
+  return MakeLayout(modes);
+}
+
 Layout MakeColumnMajorLayout(const IntTuple &shape) {
   return Layout(shape, CompactColMajor(shape));
 }
@@ -867,6 +1338,36 @@ Layout MakeIdentityLayout(const IntTuple &shape) {
   return Layout(shape, IdentityStride(shape, path));
 }
 
+Layout MakeLayout(const Array<Layout> &layouts) {
+  Array<IntTuple> sh, st;
+  for (const Layout &l : layouts) {
+    sh.push_back(l->shape);
+    st.push_back(l->stride);
+  }
+  return Layout(IntTupleTuple(sh), IntTupleTuple(st));
+}
+
+Layout Layout::WithShape(const IntTuple &shape) const {
+  return Composition(*this, MakeColumnMajorLayout(shape));
+}
+
+Layout Layout::Parse(const ffi::String &text) {
+  // The printed spelling "shape:stride"; the shape holds no ':' so the first
+  // one splits.
+  std::string s(text);
+  size_t colon = s.find(':');
+  ICHECK_NE(colon, std::string::npos)
+      << "Layout text must be 'shape:stride', got '" << s << "'";
+  return Layout(IntTuple::Parse(s.substr(0, colon)),
+                IntTuple::Parse(s.substr(colon + 1)));
+}
+
+void Layout::Print(std::ostream &os) const {
+  (*this)->shape.Print(os);
+  os << ":";
+  (*this)->stride.Print(os);
+}
+
 ComposedLayout::ComposedLayout(Swizzle swizzle, int64_t offset, Layout layout) {
   auto node = make_object<ComposedLayoutNode>();
   node->swizzle = std::move(swizzle);
@@ -874,6 +1375,48 @@ ComposedLayout::ComposedLayout(Swizzle swizzle, int64_t offset, Layout layout) {
   node->layout = std::move(layout);
   data_ = std::move(node);
 }
+
+namespace {
+
+// CuTe upcast<N>/downcast<N> on one scalar mode (layout.hpp:1806-1855).
+// upcast/downcast scale the unit-stride mode's SHAPE, not its stride (uniform
+// stride scaling would give a stride-1 mode a fractional stride). `up` selects
+// upcast vs downcast; factor==1 is identity. Returns (shape, stride).
+std::pair<int64_t, int64_t> RecastMode(int64_t factor, bool up, int64_t shape,
+                                       int64_t stride) {
+  if (factor == 1 || (up && stride == 0))
+    return {shape, stride};
+  if (up) {
+    int64_t a = std::abs(stride);
+    return {CeilDiv(shape, CeilDiv(factor, a)),
+            Signum(stride) * CeilDiv(a, factor)};
+  }
+  if (stride == 1 || stride == -1)
+    return {shape * factor, stride};
+  return {shape, stride * factor};
+}
+
+// Apply RecastMode over a (shape, stride) tree, preserving the hierarchy
+// (CuTe upcast/downcast recurse via transform_layout).
+std::pair<IntTuple, IntTuple>
+RecastTree(int64_t factor, bool up, const IntTuple &sh, const IntTuple &st) {
+  if (IsTuple(sh)) {
+    ICHECK(IsTuple(st) && Rank(sh) == Rank(st))
+        << "Recast: shape/stride tree mismatch";
+    Array<IntTuple> nsh, nst;
+    for (int64_t i = 0, n = Rank(sh); i < n; ++i) {
+      auto [csh, cst] = RecastTree(factor, up, sh[i], st[i]);
+      nsh.push_back(csh);
+      nst.push_back(cst);
+    }
+    return {IntTupleTuple(nsh), IntTupleTuple(nst)};
+  }
+  ICHECK(IsConst(sh) && IsConst(st)) << "Recast requires plain integer leaves";
+  auto [os, od] = RecastMode(factor, up, AsConst(sh), AsConst(st));
+  return {IntTuple(os), IntTuple(od)};
+}
+
+} // namespace
 
 ComposedLayout ComposedLayout::Recast(int old_bits, int new_bits) const {
   const ComposedLayoutNode *n = get();
@@ -883,92 +1426,29 @@ ComposedLayout ComposedLayout::Recast(int old_bits, int new_bits) const {
   ICHECK(old_log >= 0 && new_log >= 0)
       << "Recast expects power-of-two element sizes, got " << old_bits << " -> "
       << new_bits;
-  // Scaling the element width multiplies every address by old_bits/new_bits.
-  // For a clean integer layout this must be an exact power-of-two scale; the
-  // shift can be positive (smaller elements) or negative (larger elements).
-  int shift = old_log - new_log;
-  auto scale = [&](int64_t v) -> int64_t {
-    if (shift >= 0)
-      return v << shift;
-    int64_t d = static_cast<int64_t>(1) << (-shift);
-    ICHECK(v % d == 0) << "Recast cannot scale " << v << " by 2^" << shift
-                       << " without remainder";
-    return v / d;
-  };
-  // Scale every stride leaf, preserving the shape tree (TransformLeaf keeps the
-  // hierarchy; the recovered layout's strides are plain integers).
-  IntTuple new_stride = TransformLeaf(n->layout->stride, [&](IntTuple s) {
-    ICHECK(IsConst(s)) << "Recast requires plain integer strides";
-    return IntTuple(scale(AsConst(s)));
-  });
-  Layout new_layout(n->layout->shape, new_stride);
-  return ComposedLayout(n->swizzle.Recast(old_bits, new_bits), scale(n->offset),
-                        new_layout);
+  // Recasting old_bits -> new_bits is CuTe recast_layout: new>old =>
+  // upcast<new/old>, new<old => downcast<old/new>. See RecastMode for why the
+  // unit-stride mode scales its shape. The offset is a plain address.
+  bool up = new_bits >= old_bits;
+  int64_t factor = up ? (int64_t(1) << (new_log - old_log))
+                      : (int64_t(1) << (old_log - new_log));
+  auto [out_sh, out_st] =
+      RecastTree(factor, up, n->layout->shape, n->layout->stride);
+  int64_t new_offset;
+  if (factor == 1) {
+    new_offset = n->offset;
+  } else if (up) {
+    ICHECK(n->offset % factor == 0)
+        << "Recast cannot scale offset " << n->offset << " up by " << factor;
+    new_offset = n->offset / factor;
+  } else {
+    new_offset = n->offset * factor;
+  }
+  return ComposedLayout(n->swizzle.Recast(old_bits, new_bits), new_offset,
+                        Layout(out_sh, out_st));
 }
 
 namespace {
-
-// Fully evaluate a PrimExpr to an integer constant. The expression must contain
-// only integer constants and the operators a swizzled layout is built from:
-// +, -, *, FloorDiv, FloorMod, and the bitwise/shift builtins. arith::Analyzer
-// does not constant-fold bitwise ops (e.g. T.bitwise_xor) even when both
-// operands are constant, so we evaluate them ourselves. Returns std::nullopt if
-// any node is not a recognized constant-foldable form.
-std::optional<int64_t> EvalConstExpr(const PrimExpr &e) {
-  if (auto c = as_const_int(e))
-    return *c;
-  // Floored division/modulo (rounds toward -inf), matching FloorDiv/FloorMod.
-  auto fdiv = [](int64_t a, int64_t b) {
-    int64_t q = a / b, r = a % b;
-    return q - ((r != 0) && ((r < 0) != (b < 0)) ? 1 : 0);
-  };
-  auto fmod = [&](int64_t a, int64_t b) { return a - fdiv(a, b) * b; };
-  if (const auto *op = e.as<AddNode>()) {
-    auto a = EvalConstExpr(op->a), b = EvalConstExpr(op->b);
-    if (a && b)
-      return *a + *b;
-  } else if (const auto *op = e.as<SubNode>()) {
-    auto a = EvalConstExpr(op->a), b = EvalConstExpr(op->b);
-    if (a && b)
-      return *a - *b;
-  } else if (const auto *op = e.as<MulNode>()) {
-    auto a = EvalConstExpr(op->a), b = EvalConstExpr(op->b);
-    if (a && b)
-      return *a * *b;
-  } else if (const auto *op = e.as<FloorDivNode>()) {
-    auto a = EvalConstExpr(op->a), b = EvalConstExpr(op->b);
-    if (a && b && *b != 0)
-      return fdiv(*a, *b);
-  } else if (const auto *op = e.as<FloorModNode>()) {
-    auto a = EvalConstExpr(op->a), b = EvalConstExpr(op->b);
-    if (a && b && *b != 0)
-      return fmod(*a, *b);
-  } else if (const auto *op = e.as<CallNode>()) {
-    if (op->args.size() == 2) {
-      auto a = EvalConstExpr(op->args[0]), b = EvalConstExpr(op->args[1]);
-      if (a && b) {
-        if (op->op.same_as(builtin::bitwise_xor()))
-          return *a ^ *b;
-        if (op->op.same_as(builtin::bitwise_and()))
-          return *a & *b;
-        if (op->op.same_as(builtin::bitwise_or()))
-          return *a | *b;
-        if (op->op.same_as(builtin::shift_left())) {
-          ICHECK(*b >= 0 && *b < 64);
-          return *a << *b;
-        }
-        if (op->op.same_as(builtin::shift_right())) {
-          ICHECK(*b >= 0 && *b < 64);
-          return *a >> *b;
-        }
-      }
-    } else if (op->args.size() == 1 && op->op.same_as(builtin::bitwise_not())) {
-      if (auto a = EvalConstExpr(op->args[0]))
-        return ~*a;
-    }
-  }
-  return std::nullopt;
-}
 
 // When processing shared tensor layout, all the shapes and strides are int32_t.
 // Also, we need to make sure not to mix with int64_t, because otherwise there
@@ -1022,7 +1502,7 @@ public:
     int32_t addr = 0;
     for (size_t d = 0; d < forward_index_.size(); ++d) {
       PrimExpr e = Substitute(forward_index_[d], vmap);
-      std::optional<int64_t> val = EvalConstExpr(e);
+      std::optional<int64_t> val = EvaluateConstantInteger(e);
       if (!val)
         return std::nullopt;
       addr += static_cast<int32_t>(*val) * out_strides_[d];
@@ -1395,6 +1875,14 @@ Optional<Layout> RecoverPlainLayout(const AddrProbe &A, const Swizzle &swizzle,
   return plain;
 }
 
+// Build an IntTuple congruent to a flat TileLang input shape.
+IntTuple ShapeTuple(const std::vector<int32_t> &input_shape) {
+  Array<IntTuple> dims;
+  for (int32_t s : input_shape)
+    dims.push_back(IntTuple(static_cast<int64_t>(s)));
+  return IntTupleTuple(dims);
+}
+
 } // namespace
 
 // Recover a TileLang layout that has no swizzle and zero offset as a plain
@@ -1405,7 +1893,71 @@ Optional<Layout> LayoutFromTileLang(const tvm::tl::Layout &layout) {
   AddrProbe A(layout);
   if (A.shape().empty())
     return std::nullopt;
-  return RecoverPlainLayout(A, Swizzle::Identity(), /*offset=*/0);
+  Optional<Layout> plain =
+      RecoverPlainLayout(A, Swizzle::Identity(), /*offset=*/0);
+  if (!plain.defined())
+    return std::nullopt;
+  // Return a layout congruent to the input TileLang shape (not the flat form).
+  return plain.value().WithShape(ShapeTuple(A.shape()));
+}
+
+// Recover a multi-output TileLang layout while keeping its codomain hierarchy:
+// each output coordinate axis is recovered as its own plain affine layout and
+// rerouted onto the basis axis E<i>, so the result maps a logical coordinate to
+// the full output coordinate tuple (the inverse of Python's
+// Layout.to_tilelang). LayoutFromTileLang instead serializes all output axes
+// into one flat address.
+Optional<Layout> LayoutFromTileLangHierarchical(const tvm::tl::Layout &layout) {
+  ICHECK(layout.defined());
+  Array<PrimExpr> input_shape = layout->InputShape();
+  Array<PrimExpr> forward_index = layout->GetForwardIndex();
+  int64_t rank = static_cast<int64_t>(forward_index.size());
+  if (rank == 0)
+    return std::nullopt;
+
+  // Recover each output axis independently as a plain affine layout.
+  std::vector<Layout> projected;
+  projected.reserve(rank);
+  for (int64_t i = 0; i < rank; ++i) {
+    Optional<Layout> axis =
+        LayoutFromTileLang(tvm::tl::Layout(input_shape, {forward_index[i]}));
+    if (!axis.defined())
+      return std::nullopt;
+    projected.push_back(axis.value());
+  }
+
+  // Conform all axes to one common shape profile. WithShape is an exact
+  // composition, so refining a profile never changes the function. Threading
+  // the progressively refined profile forward hands the last axis every
+  // axis's split points; conforming each earlier axis to that finest profile
+  // then makes all shapes identical.
+  std::vector<Layout> scaled(projected);
+  for (int64_t i = 1; i < rank; ++i)
+    scaled[i] = projected[i].WithShape(scaled[i - 1]->shape);
+  for (int64_t i = 0; i + 1 < rank; ++i)
+    scaled[i] = projected[i].WithShape(scaled[rank - 1]->shape);
+  const IntTuple shape = scaled[rank - 1]->shape;
+  for (int64_t i = 0; i + 1 < rank; ++i)
+    ICHECK(StructuralEqual()(scaled[i]->shape, shape))
+        << "Hierarchical recovery produced incompatible axis profiles: "
+        << scaled[i]->shape << " vs " << shape;
+
+  // Reroute each axis onto its basis and sum, keeping broadcast (stride-0)
+  // leaves the plain additive identity -- official operator* would tag them
+  // 0@i, and 0@i + 0@j sums to a coordinate tuple, breaking shape/stride
+  // congruence for leaves no axis drives. A leaf driven by exactly one axis
+  // keeps a single ScaledBasis stride; a leaf driven by two axes sums to a
+  // coordinate tuple instead, breaking congruence -- the output axes are
+  // dependent and no cute::Layout represents that.
+  IntTuple stride = 0;
+  for (int64_t i = 0; i < rank; ++i) {
+    stride += TransformLeaf(scaled[i]->stride, [&](const IntTuple &leaf) {
+      return IsZeroLeaf(leaf) ? leaf : IntTuple(leaf * E({i}));
+    });
+  }
+  if (!Congruent(shape, stride))
+    return std::nullopt;
+  return Layout(shape, stride);
 }
 
 // Recover a swizzled affine layout, A(x) = Sw(offset + plain(x)), from a
@@ -1423,7 +1975,8 @@ Optional<Layout> LayoutFromTileLang(const tvm::tl::Layout &layout) {
 //
 // Then recover the plain layout and prove equivalence via RecoverPlainLayout.
 Optional<ComposedLayout>
-ComposedLayoutFromTileLang(const tvm::tl::Layout &layout) {
+ComposedLayoutFromTileLang(const tvm::tl::Layout &layout,
+                           std::optional<int> least_b_bits) {
   AddrProbe A(layout);
   if (A.shape().empty())
     return std::nullopt;
@@ -1435,17 +1988,13 @@ ComposedLayoutFromTileLang(const tvm::tl::Layout &layout) {
   if (!A0)
     return std::nullopt;
 
-  // Collect the image column of every power-of-two bit-atom. Probe bit p of dim
-  // k (one-hot 1 << p) for p < ctz(shape[k]): only then does 2^(p+1) divide the
-  // extent, so bit p toggles cleanly within the dim and the one-hot isolates a
-  // single mode. A non-pow2 extent still contributes its low bits (192 = 64*3
-  // -> p < 6); an odd extent contributes none.
+  // Collect the image column of every power-of-two bit-atom.
   std::vector<uint64_t> cols;
   uint64_t weight1 = 0; // bit positions that are some atom's identity image.
   for (int64_t k = 0; k < n; ++k) {
     ICHECK_GT(shape[k], 0); // ctz is undefined at 0; extents are >= 1.
-    int max_p = __builtin_ctz(static_cast<uint32_t>(shape[k]));
-    for (int p = 0; p < max_p; ++p) {
+    int clean_p = __builtin_ctz(static_cast<uint32_t>(shape[k]));
+    for (int p = 0; (int64_t(1) << p) < shape[k]; ++p) {
       std::vector<int32_t> x(n, 0);
       x[k] = int32_t(1) << p;
       std::optional<int32_t> a = A(x);
@@ -1453,7 +2002,7 @@ ComposedLayoutFromTileLang(const tvm::tl::Layout &layout) {
         return std::nullopt;
       uint64_t col = static_cast<uint64_t>(*a ^ *A0);
       cols.push_back(col);
-      if (__builtin_popcountll(col) == 1)
+      if (p < clean_p && __builtin_popcountll(col) == 1)
         weight1 |= col;
     }
   }
@@ -1479,6 +2028,8 @@ ComposedLayoutFromTileLang(const tvm::tl::Layout &layout) {
          it != s_at.end() && it->second == s_shift;
          it = s_at.find(m_base + b_bits))
       ++b_bits;
+    if (least_b_bits.has_value())
+      b_bits = std::max(b_bits, *least_b_bits);
     if (s_shift < b_bits)
       return std::nullopt; // source and target bit regions must not overlap.
     swizzle = Swizzle(b_bits, m_base, s_shift);
@@ -1490,57 +2041,59 @@ ComposedLayoutFromTileLang(const tvm::tl::Layout &layout) {
   Optional<Layout> plain = RecoverPlainLayout(A, swizzle, offset);
   if (!plain.defined())
     return std::nullopt;
-  return ComposedLayout(swizzle, offset, plain.value());
+  // Return a layout congruent to the input TileLang shape (not the flat form),
+  // so callers can index modes positionally (e.g. logical_divide per mode).
+  return ComposedLayout(swizzle, offset,
+                        plain.value().WithShape(ShapeTuple(A.shape())));
+}
+
+// Restrict an affine cute::Layout to the sub-tile selected by `range` (one
+// Range per top-level mode, e.g. a BufferRegion's per-axis ranges). The layout
+// may be hierarchical (a swizzle-split decoded layout): each mode is reshaped
+// to its logical extent via CuTe `with_shape`, which flattens the split sub-
+// modes back to the logical slice. Because the layout is affine, evaluating it
+// at the region origin `mins` gives a single base offset, so:
+//   layout(mins + c) == layout(mins) + sublayout(c)  for all c in the sub-tile.
+// Returns (offset, sublayout). `mins` may be dynamic (e.g. a sliced operand
+// `B[:, j*64:...]` inside a loop), so the offset is an IntTuple, not an int.
+Tuple<IntTuple, Layout> Restrict(const Layout &layout,
+                                 const Array<Range> &range) {
+  int64_t r = Rank(layout->shape);
+  ICHECK_EQ(static_cast<int64_t>(range.size()), r)
+      << "Restrict: region rank " << range.size() << " != layout rank " << r;
+
+  Array<IntTuple> min_modes;
+  Array<Layout> sub_modes;
+  for (int64_t i = 0; i < r; ++i) {
+    min_modes.push_back(range[i]->min);
+    // Skip statically-extent-1 modes (e.g. a pipeline stage pinned to one
+    // element): they'd leave size-1 modes that break the GMMA canonical divide.
+    const auto *ext_imm = range[i]->extent.as<IntImmNode>();
+    if (ext_imm && ext_imm->value == 1)
+      continue;
+    sub_modes.push_back(layout[i].WithShape(range[i]->extent));
+  }
+  IntTuple offset = layout(IntTupleTuple(min_modes));
+  if (sub_modes.empty()) // everything pinned to one element: scalar (1):(0).
+    return Tuple<IntTuple, Layout>(offset, Layout(1, 0));
+  return Tuple<IntTuple, Layout>(offset, MakeLayout(sub_modes));
 }
 
 namespace {
 
-// CuTe-notation formatters (the single source of truth shared by C++ stream
-// output and Python __str__/__repr__ via the __ffi_repr__ hooks below).
-std::string FormatIntTuple(const IntTuple &t) {
-  if (const auto *c = t.as<IntTupleConstNode>()) {
-    return std::to_string(c->value);
-  }
-  if (const auto *e = t.as<IntTuplePrimExprNode>()) {
-    std::ostringstream os;
-    os << e->value;
-    return os.str();
-  }
-  if (const auto *b = t.as<IntTupleScaledBasisNode>()) {
-    // CuTe scaled-basis spelling value@m@...: the mode path prints
-    // innermost-first (CuTe's E<...> print order), e.g. E<1,0> -> 1@0@1.
-    std::ostringstream os;
-    os << FormatIntTuple(b->value);
-    for (auto it = b->basis.rbegin(); it != b->basis.rend(); ++it)
-      os << "@" << *it;
-    return os.str();
-  }
-  const auto *a = t.as<IntTupleTupleNode>();
-  ICHECK(a != nullptr) << "FormatIntTuple on an unknown IntTuple kind";
+// Stream any Print-able object into a String (for the __ffi_repr__ hooks).
+template <class T> ffi::String PrintToString(const T &value) {
   std::ostringstream os;
-  os << "(";
-  for (size_t i = 0; i < a->fields.size(); ++i) {
-    if (i > 0)
-      os << ",";
-    os << FormatIntTuple(a->fields[i]);
-  }
-  os << ")";
+  value.Print(os);
   return os.str();
-}
-
-std::string FormatSwizzle(const SwizzleNode *s) {
-  std::ostringstream os;
-  os << "Sw<" << s->b_bits << "," << s->m_base << "," << s->s_shift << ">";
-  return os.str();
-}
-
-std::string FormatLayout(const LayoutNode *l) {
-  return FormatIntTuple(l->shape) + ":" + FormatIntTuple(l->stride);
 }
 
 std::string FormatComposedLayout(const ComposedLayoutNode *c) {
-  return FormatSwizzle(c->swizzle.get()) + " o " + std::to_string(c->offset) +
-         " o " + FormatLayout(c->layout.get());
+  std::ostringstream os;
+  c->swizzle.Print(os);
+  os << " o " << c->offset << " o ";
+  c->layout.Print(os);
+  return os.str();
 }
 
 } // namespace
@@ -1562,29 +2115,27 @@ TVM_FFI_STATIC_INIT_BLOCK() {
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;
   refl::TypeAttrDef<SwizzleNode>().def(
-      refl::type_attr::kRepr, [](Swizzle s, ffi::Function) -> ffi::String {
-        return FormatSwizzle(s.get());
-      });
+      refl::type_attr::kRepr,
+      [](Swizzle s, ffi::Function) -> ffi::String { return PrintToString(s); });
   refl::TypeAttrDef<IntTupleConstNode>().def(
       refl::type_attr::kRepr, [](IntTuple t, ffi::Function) -> ffi::String {
-        return FormatIntTuple(t);
+        return PrintToString(t);
       });
   refl::TypeAttrDef<IntTuplePrimExprNode>().def(
       refl::type_attr::kRepr, [](IntTuple t, ffi::Function) -> ffi::String {
-        return FormatIntTuple(t);
+        return PrintToString(t);
       });
   refl::TypeAttrDef<IntTupleScaledBasisNode>().def(
       refl::type_attr::kRepr, [](IntTuple t, ffi::Function) -> ffi::String {
-        return FormatIntTuple(t);
+        return PrintToString(t);
       });
   refl::TypeAttrDef<IntTupleTupleNode>().def(
       refl::type_attr::kRepr, [](IntTuple t, ffi::Function) -> ffi::String {
-        return FormatIntTuple(t);
+        return PrintToString(t);
       });
   refl::TypeAttrDef<LayoutNode>().def(
-      refl::type_attr::kRepr, [](Layout l, ffi::Function) -> ffi::String {
-        return FormatLayout(l.get());
-      });
+      refl::type_attr::kRepr,
+      [](Layout l, ffi::Function) -> ffi::String { return PrintToString(l); });
   refl::TypeAttrDef<ComposedLayoutNode>().def(
       refl::type_attr::kRepr,
       [](ComposedLayout c, ffi::Function) -> ffi::String {
@@ -1604,10 +2155,14 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       // -- Swizzle --------------------------------------------------------
       .def("tl.cute.swizzle_is_swizzled",
            [](const Swizzle &swizzle) { return swizzle->IsSwizzled(); })
+      .def("tl.cute.swizzle_to_swizzle_mode",
+           [](const Swizzle &swizzle) { return swizzle->ToSwizzleMode(); })
       .def("tl.cute.swizzle_recast",
            [](const Swizzle &swizzle, int old_bits, int new_bits) {
              return swizzle.Recast(old_bits, new_bits);
            })
+      .def("tl.cute.swizzle_parse",
+           [](const ffi::String &text) { return Swizzle::Parse(text); })
       // -- IntTuple leaf builders ----------------------------------------
       .def("tl.cute.make_int_const",
            [](int64_t value) { return IntTuple(value); })
@@ -1628,6 +2183,8 @@ TVM_FFI_STATIC_INIT_BLOCK() {
            [](const IntTuple &a, const IntTuple &b) { return a + b; })
       .def("tl.cute.int_tuple_mul",
            [](const IntTuple &a, const IntTuple &b) { return a * b; })
+      .def("tl.cute.int_tuple_parse",
+           [](const ffi::String &text) { return IntTuple::Parse(text); })
       .def("tl.cute.product", [](const IntTuple &t) { return Product(t); })
       // -- Layout constructor + accessors --------------------------------
       // Build a (possibly hierarchical / dynamic) layout from congruent
@@ -1635,6 +2192,12 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       .def("tl.cute.make_layout",
            [](IntTuple shape, IntTuple stride) {
              return Layout(std::move(shape), std::move(stride));
+           })
+      .def("tl.cute.make_layout_concat",
+           [](const Array<Layout> &layouts) { return MakeLayout(layouts); })
+      .def("tl.cute.with_shape",
+           [](const Layout &layout, const IntTuple &shape) {
+             return layout.WithShape(shape);
            })
       .def("tl.cute.layout_get",
            [](const Layout &layout, int64_t index) { return layout[index]; })
@@ -1644,6 +2207,8 @@ TVM_FFI_STATIC_INIT_BLOCK() {
            [](const Layout &layout, const IntTuple &coord) {
              return layout(coord);
            })
+      .def("tl.cute.layout_parse",
+           [](const ffi::String &text) { return Layout::Parse(text); })
       .def("tl.cute.layout_shape",
            [](const Layout &layout) { return layout->shape; })
       .def("tl.cute.layout_stride",
@@ -1659,6 +2224,8 @@ TVM_FFI_STATIC_INIT_BLOCK() {
            [](const Layout &layout) { return Coalesce(layout); })
       .def("tl.cute.right_inverse",
            [](const Layout &layout) { return RightInverse(layout); })
+      .def("tl.cute.left_inverse",
+           [](const Layout &layout) { return LeftInverse(layout); })
       .def("tl.cute.composition",
            [](const Layout &lhs, const Layout &rhs) {
              return Composition(lhs, rhs);
@@ -1666,6 +2233,37 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       .def("tl.cute.coalesce_max",
            [](const Layout &layout, int64_t max_extent) {
              return Coalesce(layout, max_extent);
+           })
+      .def("tl.cute.filter",
+           [](const Layout &layout) { return Filter(layout); })
+      .def("tl.cute.congruent",
+           [](const IntTuple &a, const IntTuple &b) { return Congruent(a, b); })
+      .def(
+          "tl.cute.compatible",
+          [](const IntTuple &a, const IntTuple &b) { return Compatible(a, b); })
+      .def("tl.cute.coshape",
+           [](const Layout &layout) { return Coshape(layout); })
+      .def("tl.cute.cosize",
+           [](const Layout &layout) { return Cosize(layout); })
+      .def("tl.cute.complement",
+           [](const Layout &layout, int64_t cotarget) {
+             return Complement(layout, cotarget);
+           })
+      .def("tl.cute.logical_divide",
+           [](const Layout &layout, const Layout &tiler) {
+             return LogicalDivide(layout, tiler);
+           })
+      .def("tl.cute.logical_product",
+           [](const Layout &block, const Layout &tiler) {
+             return LogicalProduct(block, tiler);
+           })
+      .def("tl.cute.tiled_product",
+           [](const Layout &block, const Layout &tiler) {
+             return TiledProduct(block, tiler);
+           })
+      .def("tl.cute.blocked_product",
+           [](const Layout &block, const Layout &tiler) {
+             return BlockedProduct(block, tiler);
            })
       // -- Make*Layout ----------------------------------------------------
       .def("tl.cute.make_column_major_layout",
@@ -1684,9 +2282,20 @@ TVM_FFI_STATIC_INIT_BLOCK() {
            [](const tvm::tl::Layout &layout) {
              return LayoutFromTileLang(layout);
            })
-      .def("tl.cute.composed_layout_from_tilelang",
+      .def("tl.cute.layout_from_tilelang_hierarchical",
            [](const tvm::tl::Layout &layout) {
-             return ComposedLayoutFromTileLang(layout);
+             return LayoutFromTileLangHierarchical(layout);
+           })
+      .def("tl.cute.composed_layout_from_tilelang",
+           [](const tvm::tl::Layout &layout, Optional<int64_t> least_b_bits) {
+             return ComposedLayoutFromTileLang(
+                 layout, least_b_bits ? std::optional<int>(
+                                            static_cast<int>(*least_b_bits))
+                                      : std::nullopt);
+           })
+      .def("tl.cute.restrict",
+           [](const Layout &layout, const Array<Range> &range) {
+             return Restrict(layout, range);
            });
 }
 

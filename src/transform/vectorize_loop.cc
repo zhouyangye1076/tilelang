@@ -1,22 +1,3 @@
-/*
- * Licensed to the Apache Software Foundation (ASF) under one
- * or more contributor license agreements.  See the NOTICE file
- * distributed with this work for additional information
- * regarding copyright ownership.  The ASF licenses this file
- * to you under the Apache License, Version 2.0 (the
- * "License"); you may not use this file except in compliance
- * with the License.  You may obtain a copy of the License at
- *
- *   http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
-
 /*!
  * \file vectorize_loop.cc
  */
@@ -660,8 +641,15 @@ public:
       return GetRef<PrimExpr>(op);
     }
 
-    // Return the vectorized atomic op
-    return Call(op->dtype, GetVectorizedAtomicOp(vector_size), {dst, src});
+    // Return the vectorized atomic op, carrying the trailing operands
+    // (memory_order) so the wide atomic honors the requested ordering just like
+    // the scalar path does. Copied as-is: the order is a scalar constant and
+    // must not be broadcast to the vector lanes.
+    Array<PrimExpr> new_args{dst, src};
+    for (size_t i = 2; i < op->args.size(); ++i) {
+      new_args.push_back(op->args[i]);
+    }
+    return Call(op->dtype, GetVectorizedAtomicOp(vector_size), new_args);
   }
 
   static std::optional<int> GetAccessPtrElementBits(const PrimExpr &expr) {
@@ -967,7 +955,7 @@ public:
       return GetRef<Stmt>(op);
     } else {
       return For(op->loop_var, op->min, extent, op->kind, body,
-                 op->thread_binding, op->annotations);
+                 op->thread_binding, op->annotations, op->step, op->span);
     }
   }
 
@@ -1203,7 +1191,8 @@ public:
     Stmt stmt = StmtMutator::VisitStmt_(op);
     op = stmt.as<ForNode>();
     if (op->kind == ForKind::kVectorized) {
-      return For(op->loop_var, op->min, op->extent, ForKind::kSerial, op->body);
+      return For(op->loop_var, op->min, op->extent, ForKind::kSerial, op->body,
+                 op->thread_binding, op->annotations, op->step, op->span);
     } else {
       return stmt;
     }

@@ -151,6 +151,19 @@ AccessRegions GemmSPNode::GetAccessRegions() const {
   return result;
 }
 
+ffi::Array<BufferRegion> GemmSPNode::GetReadBeforeWriteRegions() const {
+  ffi::Array<BufferRegion> result;
+  result.push_back(aRegion_);
+  result.push_back(eRegion_);
+  result.push_back(bRegion_);
+  // See GemmNode::GetReadBeforeWriteRegions: only a provable absence of the
+  // clear makes the accumulator's old contents a definite read.
+  if (is_zero(clear_accum)) {
+    result.push_back(cRegion_);
+  }
+  return result;
+}
+
 TileOperator GemmSPNode::Clone() const {
   auto op = make_object<GemmSPNode>(*this);
   return GemmSP(op);
@@ -166,7 +179,7 @@ Stmt GemmSPNode::Lower(const LowerArgs &lower_args,
   if (const auto f = Function::GetGlobal("tl.gemm_sp.lower")) {
     auto prim_func = Downcast<PrimFunc>(
         (*f)(GetRef<GemmSP>(this), lower_args.target, lower_args.layout_map,
-             lower_args.thread_bounds, lower_args.thread_var));
+             lower_args.thread_bounds, lower_args.thread_index));
     ICHECK(prim_func->attrs.defined());
     auto global_symbol = prim_func->attrs.GetAttr<String>("global_symbol");
     ICHECK(global_symbol.has_value());

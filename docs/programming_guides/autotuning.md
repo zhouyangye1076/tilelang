@@ -192,7 +192,10 @@ them with a per‑config timeout. On CUDA, each worker sets the current device t
 avoid context issues.
 
 Notes
-- `timeout` uses POSIX signals; on non‑Unix systems, it may not take effect.
+- `timeout` is enforced portably by running each benchmark call in a daemon
+  thread and waiting for at most the configured duration. A timed-out native or
+  CUDA call cannot be forcibly stopped, so its daemon thread may continue until
+  the underlying call returns.
 - Logs are written to `autotuner.log` in the working directory.
 
 ## Caching
@@ -209,7 +212,6 @@ Disk cache contents (per key)
 
 Control via env vars (tilelang.env)
 - `TILELANG_CACHE_DIR` (default `~/.tilelang/cache`)
-- `TILELANG_TMP_DIR` (default `$TILELANG_CACHE_DIR/tmp`)
 - Disable all kernel caches: `TILELANG_DISABLE_CACHE=1`
 - Disable autotune disk cache only: `TILELANG_AUTO_TUNING_DISABLE_CACHE=1`
 
@@ -220,7 +222,7 @@ CPU worker control
 
 Backend notes
 - NVRTC backend persists `.cubin` and a Python launcher.
-- Torch/DLPack backend may not save artifacts to disk; in this case, only
+- Torch backend may not save artifacts to disk; in this case, only
   in‑memory caching applies and a warning is logged.
 
 ## Alternative: Manual Sweeps with par_compile
@@ -268,7 +270,7 @@ best(A, B, C)
 ```
 
 Notes
-- DLPack/Torch execution backend may not persist compiled binaries; in that
+- Torch execution backend may not persist compiled binaries; in that
   case, re‑compilation is needed on load or use a different backend.
 - The directory contains human‑readable JSONs (best config/latency) and sources.
 

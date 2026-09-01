@@ -7,6 +7,7 @@
 #define TVM_TL_LAYOUT_CUTE_LAYOUT_H_
 
 #include "support/check.h"
+#include "swizzle_mode.h"
 #include <tvm/ffi/container/array.h>
 #include <tvm/ffi/object.h>
 #include <tvm/ffi/reflection/registry.h>
@@ -76,6 +77,20 @@ public:
   // <b,4,3> this is the CUtensorMap swizzle size (32/64/128 B for b = 1/2/3).
   int64_t Granularity() const { return int64_t(1) << (m_base + b_bits); }
 
+  /// The canonical swizzle mode supported by the hardware.
+  /// @pre this should be in byte-address space, so M=4 and S=3 if there is
+  /// swizzling present.
+  SwizzleMode ToSwizzleMode() const {
+    if (b_bits == 0) {
+      return SwizzleMode::None();
+    }
+    ICHECK(m_base == 4 && s_shift == 3 && b_bits >= 1 && b_bits <= 3)
+        << "Not a canonical GMMA swizzle atom Sw<" << b_bits << "," << m_base
+        << "," << s_shift << ">; expected Sw<{1,2,3},4,3>";
+    // b_bits 1->32B(ord 1), 2->64B(ord 2), 3->128B(ord 3).
+    return SwizzleMode::FromOrdinal(b_bits);
+  }
+
   // Apply the swizzle to a physical offset: ZZZ ^= YYY.
   int64_t Apply(int64_t offset) const;
 };
@@ -90,6 +105,12 @@ public:
   // Reinterpret the swizzle when the underlying buffer is viewed as a different
   // element type.
   TVM_DLL Swizzle Recast(int old_bits, int new_bits) const;
+
+  // Parse the CuTe spelling "Sw<b,m,s>" (the inverse of Print).
+  TVM_DLL static Swizzle Parse(const ffi::String &text);
+
+  // Print in the CuTe spelling "Sw<b,m,s>".
+  TVM_DLL void Print(std::ostream &os) const;
 
   TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(Swizzle, ObjectRef, SwizzleNode);
 };
@@ -130,6 +151,14 @@ public:
     *this = *this * other;
     return *this;
   }
+
+  // Parse the CuTe spelling (the inverse of Print): nested "(a,b,...)"
+  // tuples, integer leaves, and scaled bases "v@m@..." with the mode path
+  // innermost-first (E<1,0> is spelled 1@0@1).
+  TVM_DLL static IntTuple Parse(const ffi::String &text);
+
+  // Print in the CuTe spelling.
+  TVM_DLL void Print(std::ostream &os) const;
 
   TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(IntTuple, ObjectRef, IntTupleNode);
 };
@@ -299,6 +328,10 @@ TVM_DLL IntTupleTuple Wrap(const IntTuple &t);
 // matches -- same nesting and same rank at every branch.
 TVM_DLL bool Congruent(const IntTuple &a, const IntTuple &b);
 
+/// CuTe shape compatibility (`a <= b`): `a` and `b` have the same total size,
+/// and every coordinate into `a` is also a valid coordinate into `b`.
+TVM_DLL bool Compatible(const IntTuple &a, const IntTuple &b);
+
 // Higher-order function mapping each leaf by `f`.
 template <class F> IntTuple TransformLeaf(const IntTuple &t, F &&f) {
   if (!IsTuple(t))
@@ -363,6 +396,15 @@ public:
   ///         is a tuple.
   TVM_DLL IntTuple operator()(const IntTuple &coord) const;
 
+  // Compose with a column-major layout of this shape.
+  TVM_DLL Layout WithShape(const IntTuple &shape) const;
+
+  // Parse the CuTe spelling "shape:stride" (the inverse of Print).
+  TVM_DLL static Layout Parse(const ffi::String &text);
+
+  // Print in the CuTe spelling "shape:stride".
+  TVM_DLL void Print(std::ostream &os) const;
+
   TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(Layout, ObjectRef, LayoutNode);
 };
 
@@ -388,6 +430,12 @@ TVM_DLL Layout Coalesce(const Layout &layout);
 /// @return layout(result(i)) == i for all i < size(result).
 TVM_DLL Layout RightInverse(const Layout &layout);
 
+/// Left-inverse of an injective layout (CuTe left_inverse):
+/// @return result(layout(i)) == i for all i < size(layout).
+/// Like CuTe, ICHECKs when the sorted strides do not form the divisibility
+/// chain the inverse requires (an injective layout with irregular gaps).
+TVM_DLL Layout LeftInverse(const Layout &layout);
+
 /// Composition lhs o rhs.
 /// @return result(c) == lhs(rhs(c)) for all c in the domain of rhs.
 /// @post size(result) == size(rhs).
@@ -403,7 +451,46 @@ TVM_DLL Layout Coalesce(const Layout &layout, int64_t max_extent);
 /// Take a given number of modes from a layout.
 TVM_DLL Layout Take(const Layout &layout, int64_t n);
 
-// Column major layout over `shape`.
+/// Drop stride-0 and size-1 modes, then coalesce.
+TVM_DLL Layout Filter(const Layout &layout);
+
+/// Codomain shape of a layout (CuTe coshape): the per-axis extents
+/// 1 + inner_product(shape - 1, |stride|), e.g.
+/// coshape((128,32):(1@0,1@1)) == (128,32).
+TVM_DLL IntTuple Coshape(const Layout &layout);
+
+/// Codomain size of a layout (CuTe cosize): size(coshape(layout)).
+/// @post for all `0 <= i < size(layout)`, layout(i) < result.
+TVM_DLL IntTuple Cosize(const Layout &layout);
+
+/// Complement of a layout.
+TVM_DLL Layout Complement(const Layout &layout, int64_t cotarget);
+
+/// Complement against the layout's own cosize.
+TVM_DLL Layout Complement(const Layout &layout);
+
+/// Logical divide of `layout` by `tiler`.
+/// Splits each tiled mode into (tile, rest).
+/// @pre `tiler` and `Size(layout)` must be static.
+TVM_DLL Layout LogicalDivide(const Layout &layout, const Layout &tiler);
+
+/// Logical product of a block layout and a tiler layout.
+/// Repeats `block` according to `tiler`, returning `(block, rest)`.
+/// @pre `Size(block)` and `Cosize(tiler)` must be static.
+TVM_DLL Layout LogicalProduct(const Layout &block, const Layout &tiler);
+
+/// Tiled product convenience form: keep `block` as the first mode and unpack
+/// the actual repeated mode of the logical product after it.
+TVM_DLL Layout TiledProduct(const Layout &block, const Layout &tiler);
+
+/// Blocked product: repeat `block` over `tiler` and zip the per-mode pairs, so
+/// mode i of the result is ((block_i, rest_i)) and accepts a flat coordinate
+/// covering block extent x tiler extent along that mode.
+/// @post Rank(result) == max(Rank(block), Rank(tiler)).
+TVM_DLL Layout BlockedProduct(const Layout &block, const Layout &tiler);
+
+// Column major layout over `shape`.  Size-1 modes take stride 0 and leave
+// the running product untouched (CuTe compact_col_major, stride.hpp:302).
 template <typename Container>
 inline Layout MakeColumnMajorLayout(const Container &shape) {
   int64_t n = shape.size();
@@ -413,13 +500,18 @@ inline Layout MakeColumnMajorLayout(const Container &shape) {
   IntTuple stride = 1;
   for (int64_t k = 0; k < n; ++k) {
     sh.push_back(shape[k]);
+    if (IsConst(IntTuple(shape[k])) && AsConst(IntTuple(shape[k])) == 1) {
+      st.push_back(IntTuple(int64_t(0)));
+      continue;
+    }
     st.push_back(stride);
     stride *= shape[k];
   }
   return Layout(std::move(sh), std::move(st));
 }
 
-// Row major layout over `shape`.
+// Row major layout over `shape`.  Size-1 modes take stride 0 (CuTe
+// compact_row_major).
 template <typename Container>
 inline Layout MakeRowMajorLayout(const Container &shape) {
   int64_t n = shape.size();
@@ -427,6 +519,10 @@ inline Layout MakeRowMajorLayout(const Container &shape) {
   IntTuple stride = 1;
   for (int64_t k = n - 1; k >= 0; --k) {
     sh.Set(k, shape[k]);
+    if (IsConst(IntTuple(shape[k])) && AsConst(IntTuple(shape[k])) == 1) {
+      st.Set(k, IntTuple(int64_t(0)));
+      continue;
+    }
     st.Set(k, stride);
     stride *= shape[k];
   }
@@ -455,6 +551,9 @@ TVM_DLL Layout MakeRowMajorLayout(const IntTuple &shape);
 
 // Identity layout over `shape`: per-axis unit ScaledBases.
 TVM_DLL Layout MakeIdentityLayout(const IntTuple &shape);
+
+// Concatenate layouts.
+TVM_DLL Layout MakeLayout(const Array<Layout> &layouts);
 
 // A CuTe ComposedLayout of the form Swizzle o offset o Layout.
 // Evaluating at x yields swizzle.apply(offset + layout(x)).
@@ -497,10 +596,17 @@ public:
 };
 
 /// Recover an affine TileLang layout as a cute::Layout.
-/// @return result(coords) == layout(coords)
+/// @return result(coords) == serialize(layout(coords))
 /// @return nullopt if the address is not purely affine (e.g. it has a swizzle,
 ///         a non-zero base offset, or a non-constant extent).
 Optional<Layout> LayoutFromTileLang(const tvm::tl::Layout &layout);
+
+/// Recover a hierarchical affine TileLang layout as a cute::Layout.
+/// Each mode in the output indices is multiplied with a scaled basis.
+/// @return result(coords) == layout(coords)
+/// @return nullopt if any of the output modes is not purely affine, or
+///         different output modes are dependent.
+Optional<Layout> LayoutFromTileLangHierarchical(const tvm::tl::Layout &layout);
 
 /// Recover a possibly swizzled and offset TileLang layout as a
 /// cute::ComposedLayout.
@@ -511,7 +617,14 @@ Optional<Layout> LayoutFromTileLang(const tvm::tl::Layout &layout);
 /// @note Addresses are element-offset positions; recast with
 ///       `.Recast(dtype.bits(), 8)` for the byte-address uses.
 Optional<ComposedLayout>
-ComposedLayoutFromTileLang(const tvm::tl::Layout &layout);
+ComposedLayoutFromTileLang(const tvm::tl::Layout &layout,
+                           std::optional<int> least_b_bits = std::nullopt);
+
+/// Restrict the layout to a sublayout defined by a region.
+/// @return result.sublayout(coords_in_region) + result.offset
+//            == layout(range.min + coords_in_region)
+Tuple<IntTuple, Layout> Restrict(const Layout &layout,
+                                 const Array<Range> &range);
 
 } // namespace cute
 } // namespace tl
